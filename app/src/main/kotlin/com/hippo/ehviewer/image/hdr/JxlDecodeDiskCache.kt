@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import okio.Path
 import splitties.init.appCtx
 import java.io.File
 import java.nio.ByteBuffer
@@ -45,10 +46,18 @@ object JxlDecodeDiskCache {
     /** Stable key for on-disk page sources; null means "do not cache". */
     fun keyFor(src: ImageSource, edge: Int): String? {
         if (src !is PathSource) return null
-        val f = File(src.source.toString())
+        return keyFor(src.source, edge)
+    }
+
+    /** Path-based key, shared by the interactive decode and the background precache. */
+    fun keyFor(source: Path, edge: Int): String? {
+        val f = File(source.toString())
         if (!f.isFile) return null
         return sha256Hex("${f.absolutePath}|${f.length()}|$edge|$VERSION")
     }
+
+    /** Cheap existence check so the precacher skips pages already on disk. */
+    fun has(key: String): Boolean = File(dir, "$key.bin").isFile
 
     /** Read a cached decode. Returns null on miss or any corruption. */
     fun load(key: String): Cached? {
@@ -87,25 +96,33 @@ object JxlDecodeDiskCache {
 
     /** Persist a decode off the reader's critical path; atomic tmp+rename. */
     fun saveAsync(key: String, bytes: ByteArray, w: Int, h: Int) {
-        scope.launch {
-            try {
-                if (!dir.isDirectory && !dir.mkdirs()) return@launch
-                val header = ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(MAGIC).putInt(VERSION).putInt(w).putInt(h).array()
-                val tmp = File(dir, "$key.bin.tmp")
-                tmp.outputStream().use { out ->
-                    out.write(header)
-                    out.write(bytes)
-                }
-                val dst = File(dir, "$key.bin")
-                if (!tmp.renameTo(dst)) {
-                    tmp.delete()
-                    return@launch
-                }
-                trim()
-            } catch (e: Throwable) {
-                Log.w(TAG, "save failed for $key", e)
+        scope.launch { save(key, bytes, w, h) }
+    }
+
+    /**
+     * Synchronous persist with atomic tmp+rename. Used by the background precacher
+     * so a "completed" precache guarantees the cache file is on disk before its
+     * slot is released — otherwise a fast flip could race the async writer and
+     * soft-decode the same page twice.
+     */
+    fun save(key: String, bytes: ByteArray, w: Int, h: Int) {
+        try {
+            if (!dir.isDirectory && !dir.mkdirs()) return
+            val header = ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(MAGIC).putInt(VERSION).putInt(w).putInt(h).array()
+            val tmp = File(dir, "$key.bin.tmp")
+            tmp.outputStream().use { out ->
+                out.write(header)
+                out.write(bytes)
             }
+            val dst = File(dir, "$key.bin")
+            if (!tmp.renameTo(dst)) {
+                tmp.delete()
+                return
+            }
+            trim()
+        } catch (e: Throwable) {
+            Log.w(TAG, "save failed for $key", e)
         }
     }
 

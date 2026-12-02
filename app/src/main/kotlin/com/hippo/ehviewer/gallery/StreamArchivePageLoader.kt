@@ -9,6 +9,7 @@ import com.hippo.ehviewer.image.ImageSource
 import com.hippo.ehviewer.image.PathSource
 import com.hippo.ehviewer.image.byteBufferSource
 import com.hippo.ehviewer.image.hdr.HdrConvertCache
+import com.hippo.ehviewer.image.hdr.LibDirectDecode
 import com.hippo.ehviewer.jni.closeArchive
 import com.hippo.ehviewer.jni.continueStreamTarIndex
 import com.hippo.ehviewer.jni.extractToByteBuffer
@@ -308,6 +309,19 @@ suspend inline fun <T> useStreamArchivePageLoader(
 
                     override fun getImageExtension(index: Int) = getExtension(index)
 
+                    /**
+                     * In lib-direct mode JXL pages are soft-decoded straight to a Bitmap.
+                     * Keeping them only in RAM defeats both the decode-result disk cache
+                     * and the background precache: a RAM page has no stable source path,
+                     * so JxlDecodeDiskCache.keyFor() returns null. Route JXL pages through
+                     * the on-disk page cache instead so pre-decoded pages are reusable
+                     * across flips. This trades a little disk (within the existing quota)
+                     * for far less CPU work and LESS RAM (no JXL bytes held in ramPages).
+                     */
+                    private fun jxlNeedsDisk(index: Int): Boolean =
+                        Settings.readerLibDirectBitmap.value &&
+                            getExtension(index).equals("jxl", ignoreCase = true)
+
                     override fun savePage(index: Int, file: Path): Boolean = runCatching {
                         ramPages[index]?.let {
                             java.io.File(file.toString()).writeBytes(it)
@@ -346,7 +360,9 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         val cacheOff = Settings.disableReaderNetworkCache.value
                         if (cacheOff && !Settings.readerAllowNetworkCacheRaw.value) return
                         pages.forEach { index ->
-                            if (cacheOff && !RawNetworkPageCache.wantsDisk(getExtension(index))) return@forEach
+                            if (cacheOff && !jxlNeedsDisk(index) &&
+                                !RawNetworkPageCache.wantsDisk(getExtension(index))
+                            ) return@forEach
                             ensureExtract(index, interactive = false)
                         }
                     }
@@ -390,19 +406,24 @@ suspend inline fun <T> useStreamArchivePageLoader(
                      * convert concurrency never exceeds the interactive path.
                      */
                     private fun scheduleWarmup(index: Int, primary: Path) {
-                        // Lib-direct mode decodes the original JXL straight to a Bitmap.
-                        // resolvePagePath() then prefers that original and ignores the
-                        // Coil-ready JPEG sibling, so warming it is pure waste — and with
-                        // persistTo=primary (network cache off) it would even overwrite the
-                        // original the reader needs. Skip the encode entirely; on TV the
-                        // software JPEG encode is a real CPU cost per page.
-                        if (Settings.readerLibDirectBitmap.value) return
                         if (!getExtension(index).equals("jxl", ignoreCase = true)) return
-                        val hint = "page.jxl"
-                        val persistTo = if (Settings.disableReaderNetworkCache.value) primary else null
                         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                            runCatching { HdrConvertCache.warmupArchivePage(primary, hint, persistTo) }
-                                .onFailure { logcat("JxlWarmup", it) }
+                            if (Settings.readerLibDirectBitmap.value) {
+                                // TV lib-direct mode: pre-soft-decode the JXL to BGRA
+                                // bytes and persist them, so the interactive flip hits
+                                // the disk cache instead of paying the CPU-heavy decode.
+                                // No Bitmap is built, so TV heap is unchanged; the shared
+                                // heavy-decode gate keeps this off the page-turn's CPU.
+                                runCatching { LibDirectDecode.precacheJxlPage(primary) }
+                                    .onFailure { logcat("JxlPrecache", it) }
+                            } else {
+                                // Legacy Coil mode: convert to a Coil-ready JPEG sibling.
+                                // With lib-direct off, resolvePagePath() prefers that sibling.
+                                val hint = "page.jxl"
+                                val persistTo = if (Settings.disableReaderNetworkCache.value) primary else null
+                                runCatching { HdrConvertCache.warmupArchivePage(primary, hint, persistTo) }
+                                    .onFailure { logcat("JxlWarmup", it) }
+                            }
                         }
                         if (warmupJobs.register(index, job)) job.start() else job.cancel()
                     }
@@ -514,6 +535,7 @@ suspend inline fun <T> useStreamArchivePageLoader(
                                     return@launch
                                 }
                                 val skipDisk = Settings.disableReaderNetworkCache.value &&
+                                    !jxlNeedsDisk(index) &&
                                     !RawNetworkPageCache.wantsDisk(getExtension(index))
                                 if (skipDisk) {
                                     extractToRam(index)
@@ -639,7 +661,9 @@ suspend inline fun <T> useStreamArchivePageLoader(
                                 // decode (triggered by dispatchReady → notifySourceReady) very
                                 // likely hits the cache instead of paying the software convert
                                 // on the interactive page-turn path. Safe to fail or be cancelled.
-                                if (!Settings.disableReaderNetworkCache.value) scheduleWarmup(index, written)
+                                if (!Settings.disableReaderNetworkCache.value || jxlNeedsDisk(index)) {
+                                    scheduleWarmup(index, written)
+                                }
                                 written
                             } finally {
                                 releaseByteBuffer(buffer)

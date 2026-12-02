@@ -552,7 +552,7 @@ object Settings : DataStorePreferences(null) {
     val timeoutSpeed = intPref("timeout_speed_level", 6)
 
     /** Source files/pages to download or extract ahead of the reader anchor. */
-    val preloadImage = intPref("preload_image_4", 4)
+    val preloadImage = intPref("preload_image_5", 5)
 
     /**
      * Skip reader page-image writes: SMB/WebDAV folders, stream archives, and document

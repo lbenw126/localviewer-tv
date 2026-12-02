@@ -18,16 +18,24 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.0.6-tv** |
-| versionCode（内部） | **55** |
+| versionName（用户可见） | **1.0.7-tv** |
+| versionCode（内部） | **56** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
-| 最新 APK | `/workspace/LocalViewer-TV-v1.0.6-crashfix-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
-| 大小 | arm64 58 MB / armeabi 49 MB（R8 压缩） |
-| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（有闪退 bug，勿用）；1.0.6 在 `.../1.0.6/`（两个 ABI 已上传，2026-12-02 20:04） |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.0.7-predecode-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 大小 | arm64 约 58 MB / armeabi 约 49 MB（R8 压缩） |
+| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（有闪退 bug，勿用）；1.0.6 在 `.../1.0.6/`；1.0.7 在 `.../1.0.7/`（两个 ABI 已上传，2026-12-02 20:58） |
 
-**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 55。
+**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 56。
 
-历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → 1.0.5-tv(c54, 修颜色偏蓝 + 分辨率上限 1920 + 预取 5 + 落盘缓存【**闪退，废弃**】) → **1.0.6-tv(c55, 修 1.0.5 打开图片闪退：setPixels 替代 asIntBuffer 直灌 + 预取回退 4)**。
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → 1.0.5-tv(c54, 修颜色偏蓝 + 分辨率上限 1920 + 预取 5 + 落盘缓存【**闪退，废弃**】) → 1.0.6-tv(c55, 修 1.0.5 打开图片闪退：setPixels 替代 asIntBuffer 直灌 + 预取回退 4) → **1.0.7-tv(c56, 修复落盘缓存从未生效：JXL 页改走磁盘 + 后台预解码落盘 + 预取谨慎加到 5)**。
+
+### 2.0c 1.0.7 连续翻页提速（用户 2026-12-02 反馈 1.0.6 颜色/首页正常但仍需连续播放提速）
+
+- **关键根因（此前几版落盘缓存从未生效）**：TV 默认 `disableReaderNetworkCache=true`，且 `RawNetworkPageCache.wantsDisk()` 只对相机 RAW 返回 true、JXL 返回 false。两者叠加 → WebDAV/SMB zip 内 JXL 页**一直走 RAM 路径**，`StreamArchivePageLoader.openSource()` 返回 `ByteBufferSource`；而 `JxlDecodeDiskCache.keyFor()` 只认 `PathSource`（RAM 页无稳定路径）→ 直接返回 null。结果：1.0.5 引入的"解码结果落盘缓存"在 TV 默认配置下**从没写入过**，后台 `scheduleWarmup` 也因条件不满足从不触发，`prefetchPages` 里 JXL 页被跳过。这解释了为何前几版"落盘"感受不到。用户判断正确：CloudDrive2 快就快在把内容落盘。
+- **修复（精准，只针对 lib-direct 模式 JXL 页，不动其他格式、不全局改设置）**：新增 `StreamArchivePageLoader.jxlNeedsDisk(index)` = `readerLibDirectBitmap && ext=="jxl"`，在三处应用：① `prefetchPages` 允许 JXL 页预取；② `skipDisk` 判断让 JXL 页走 `extractToCache`（磁盘）而非 `extractToRam`；③ `scheduleWarmup` 调用点允许触发。走磁盘后 `openSource()` 返回 `PathSource`，落盘缓存 key 生效；同时 JXL 原始字节不再常驻 `ramPages`，**TV 内存反而下降**（仅按已接受的磁盘额度多占少量空间）。
+- **后台预解码落盘**：`LibDirectDecode.precacheJxlPage(path)`（新）：页面解压落盘后由 `scheduleWarmup` 调起，用 `heavyDecodeGate.run(parallel=false)` **与前台翻页解码严格串行、绝不抢 CPU**，把 JXL 软解成 BGRA 后用 `JxlDecodeDiskCache.save()` **同步**落盘（保证缓存就位再释放门控槽）。gain-map 页跳过（走 legacy HDR 路径）、已缓存页跳过。翻到时 `decodeJxlSdrBitmap` 命中缓存直接构造位图，跳过现场软解 → 连续下翻提速。
+- **预解码页数谨慎增加**：`preloadImage` 4→5（key 改 `preload_image_5` 保证升级生效），只增加预取/预解码页数；`readerDecodeAhead` 保持 4 不动，避免增加解码位图内存。
+- **落盘缓存健壮性**：`JxlDecodeDiskCache` 新增 path-based `keyFor(path,edge)`、`has(key)`、同步 `save()`（异步 `saveAsync` 改为委托它）；1.5 GiB LRU 不变。
 
 ### 2.0 1.0.6 闪退修复（用户 2026-12-02 反馈 1.0.5 打开图片闪退）
 - **根因**：1.0.5 修颜色时用 `Bitmap.copyPixelsFromBuffer(view.asIntBuffer())`。`asIntBuffer()` 返回的 IntBuffer 是 ByteBuffer 的**视图**：heap-backed、既非 direct 也无 backing `int[]`（`hasArray()=false`）。`copyPixelsFromBuffer(IntBuffer)` 的 native 实现（`nativeCopyPixelsFromBuffer` 经 JNI 取数组地址）在此类 buffer 上拿到无效指针 → **SIGSEGV，进程直接崩溃**，Java 层的 `catch(Throwable)` 抓不住（这就是"闪退"而非"图片显示错误"）。v1.0.4 用 heap ByteBuffer 有 backing array 所以只颜色错、不崩。
