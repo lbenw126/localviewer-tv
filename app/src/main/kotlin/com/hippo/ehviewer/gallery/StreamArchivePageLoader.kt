@@ -52,8 +52,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import moe.tarsin.kt.install
 import okio.Path
+
+/** How many opening pages the one-shot batch warmup pre-decodes to disk. */
+const val OPENING_WARMUP_PAGES = 16
 
 /**
  * Stream-open a remote archive via [ArchiveByteSource] + libarchive seek/read.
@@ -234,6 +238,12 @@ suspend inline fun <T> useStreamArchivePageLoader(
             // separately from extractJobs (which owns the native single-flight);
             // warmup jobs are low-priority and cancelled outside the read window.
             val warmupJobs = KeyedJobRegistry<Int>()
+            // One-shot opening batch pre-decode (first N pages) lives in its own
+            // job so warmupJobs.cancelOutside() on every flip cannot kill it.
+            // Serial + yield, gated by the same exclusive heavy-decode lock, so
+            // it never steals CPU/heap from an interactive page turn.
+            val initialWarmupJob = AtomicReference<Job?>(null)
+            val initialWarmupScheduled = AtomicBoolean(false)
             val readyWaiters = ConcurrentHashMap<Int, CopyOnWriteArrayList<() -> Unit>>()
             val pagePaths = ConcurrentHashMap<Int, Path>()
             val ramPages = ConcurrentHashMap<Int, ByteArray>()
@@ -388,11 +398,57 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         // Warmup only helps pages still in the read window; drop
                         // queued converts for pages the user navigated away from.
                         warmupJobs.cancelOutside(demand.sourcePages)
+                        // One-shot opening warmup: pre-decode the first N pages to
+                        // the disk cache so the initial sequential flip is a pure
+                        // cache hit. Runs in its own serial, low-priority job —
+                        // NOT registered in warmupJobs, so the cancelOutside call
+                        // above (and every later flip) cannot cancel it. Each page
+                        // yields between extract/decode and shares the exclusive
+                        // heavy-decode gate, so a foreground turn is never blocked
+                        // for more than one page and no extra heap is retained.
+                        scheduleOpeningWarmup()
+                    }
+
+                    /**
+                     * Pre-decode the opening pages into the JPEG disk cache, once,
+                     * right after the reader plan is first established. The job is
+                     * deliberately independent of [warmupJobs] (whose entries are
+                     * cancelled on every flip when they leave the read window):
+                     * a sequential reader must not lose its head start. Pages are
+                     * extracted + decoded one at a time with a yield in between,
+                     * and every decode goes through the exclusive heavy-decode
+                     * gate, so an interactive turn is never starved of CPU/heap.
+                     */
+                    private fun scheduleOpeningWarmup() {
+                        if (!Settings.readerLibDirectBitmap.value) return
+                        if (!initialWarmupScheduled.compareAndSet(false, true)) return
+                        val count = minOf(size, OPENING_WARMUP_PAGES)
+                        if (count <= 0) return
+                        val job = scope.launch(Dispatchers.IO) {
+                            for (index in 0 until count) {
+                                ensureActive()
+                                val ext = getExtension(index)
+                                if (!ext.equals("jxl", ignoreCase = true)) continue
+                                val primary = extractToCache(index) ?: continue
+                                runCatching { LibDirectDecode.precacheJxlPage(primary) }
+                                    .onFailure { logcat("OpeningWarmup", it) }
+                                // Let a foreground page turn acquire the decode
+                                // gate between pages instead of waiting for the
+                                // whole batch; also keeps disk I/O interactive.
+                                yield()
+                            }
+                        }
+                        initialWarmupJob.getAndSet(job)?.cancel()
                     }
 
                     override fun onForeground() {
                         extractJobs.cancelAll()
                         warmupJobs.cancelAll()
+                        // A dead transport may have interrupted the opening warmup
+                        // mid-batch; drop it and re-arm so the next navigation
+                        // re-predecodes over the freshly reconnected source.
+                        initialWarmupJob.getAndSet(null)?.cancel()
+                        initialWarmupScheduled.set(false)
                         super.onForeground()
                         (source as? SmbArchiveByteSource)?.requestReconnect()
                     }
@@ -435,6 +491,7 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         tarIndexJob.getAndSet(null)?.cancel()
                         extractJobs.cancelAll()
                         warmupJobs.cancelAll()
+                        initialWarmupJob.getAndSet(null)?.cancel()
                         readyWaiters.clear()
                         // Prefer pagePaths (memory only — close runs on main via Compose dispose).
                         // Disk readdir for "all pages present" is deferred to IO so StrictMode
@@ -680,11 +737,13 @@ suspend inline fun <T> useStreamArchivePageLoader(
                 val indexJob = tarIndexJob.getAndSet(null)
                 val jobs = extractJobs.cancelAll()
                 warmupJobs.cancelAll()
+                val openingWarmupJob = initialWarmupJob.getAndSet(null)
+                openingWarmupJob?.cancel()
                 indexJob?.cancel()
                 // Unblock SMB/WebDAV reads before waiting, even when this scope was preempted.
                 runCatching { source.close() }
                 withContext(NonCancellable) {
-                    (jobs + listOfNotNull(indexJob)).joinAll()
+                    (jobs + listOfNotNull(indexJob, openingWarmupJob)).joinAll()
                 }
             }
         }

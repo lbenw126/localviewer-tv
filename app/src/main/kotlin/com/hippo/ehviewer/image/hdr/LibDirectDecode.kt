@@ -1226,7 +1226,17 @@ object LibDirectDecode {
         val cacheKey = JxlDecodeDiskCache.keyFor(src, screenEdge)
         if (cacheKey != null) {
             JxlDecodeDiskCache.load(cacheKey)?.let { cached ->
-                cachedBitmapResult(cached.bytes, cached.w, cached.h)?.let { return it }
+                JxlDecodeDiskCache.bitmapFromCached(cached)?.let { bmp ->
+                    return LibDirectResult(
+                        bitmap = bmp,
+                        isHdrContent = false,
+                        contentHdrBoost = 1f,
+                        isWideGamutSource = false,
+                        sourceWidth = cached.w,
+                        sourceHeight = cached.h,
+                        sourceBitDepth = 8,
+                    )
+                }
             }
         }
 
@@ -1247,9 +1257,12 @@ object LibDirectDecode {
             val h = info[1]
             if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return@withStillInput null
             if (bgra.size < w.toLong() * h * 4L) return@withStillInput null
-            // Persist off the critical path so a revisit skips the soft decode.
-            if (cacheKey != null) JxlDecodeDiskCache.saveAsync(cacheKey, bgra, w, h)
-            cachedBitmapResult(bgra, w, h)
+            val result = cachedBitmapResult(bgra, w, h) ?: return@withStillInput null
+            // Persist the just-built bitmap off the critical path so a revisit
+            // skips the soft decode. Reuse this bitmap for JPEG encode instead of
+            // rebuilding BGRA -> int[] on the writer thread (saves TV heap peak).
+            if (cacheKey != null) JxlDecodeDiskCache.saveBitmapAsync(cacheKey, result.bitmap)
+            result
         }
     }
 
