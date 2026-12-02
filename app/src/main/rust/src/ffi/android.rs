@@ -110,3 +110,27 @@ pub fn decodeJxlToRgba(
         Ok(out.into_raw())
     })
 }
+
+// Android 9 TV: decode JXL straight to exact screen resolution and pack BGRA
+// (little-endian ARGB_8888), so Kotlin can copyPixelsFromBuffer with no loop.
+#[cfg(feature = "jxl-decoder")]
+#[jni_fn("com.hippo.ehviewer.jni.HdrConvertKt")]
+pub fn decodeJxlToArgb8(
+    mut env: JNIEnv,
+    _class: JClass,
+    input: jbyteArray,
+    target_edge: jint,
+    out_info: jintArray,
+) -> jbyteArray {
+    jni_throwing(&mut env, |env| {
+        let input = unsafe { JByteArray::from_raw(input) };
+        let out_info = unsafe { JIntArray::from_raw(out_info) };
+        let bytes = env.convert_byte_array(&input)?;
+        let (bgra, w, h) = crate::jxl_decode::decode_jxl_argb8(&bytes, target_edge.max(0) as u32)
+            .ok_or_else(|| anyhow!("JXL ARGB8 decode failed"))?;
+        let info = [w as jint, h as jint];
+        env.set_int_array_region(&out_info, 0, &info)?;
+        let out = env.byte_array_from_slice(&bgra)?;
+        Ok(out.into_raw())
+    })
+}

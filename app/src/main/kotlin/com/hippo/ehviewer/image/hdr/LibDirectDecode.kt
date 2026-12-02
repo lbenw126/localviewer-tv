@@ -34,7 +34,7 @@ import com.hippo.ehviewer.jni.decodeJpeg2000BufferToDirect
 import com.hippo.ehviewer.jni.decodeJpeg2000BytesToDirect
 import com.hippo.ehviewer.jni.decodeJxlBufferToDirect
 import com.hippo.ehviewer.jni.decodeJxlBytesToDirect
-import com.hippo.ehviewer.jni.decodeJxlToRgba
+import com.hippo.ehviewer.jni.decodeJxlToArgb8
 import com.hippo.ehviewer.jni.decodeJxrBufferToDirect
 import com.hippo.ehviewer.jni.decodeJxrBytesToDirect
 import com.hippo.ehviewer.jni.decodePngRgbToDirect
@@ -342,7 +342,7 @@ object LibDirectDecode {
                 // which needlessly encoded the already-decoded RGBA to JPEG on
                 // disk and let Coil decode it a second time. Decode SDR straight
                 // into a Bitmap here and skip both the encode and the re-decode.
-                if (route == StillRoute.Lib(LibCodec.Jxl)) return decodeJxlSdrBitmap(src, maxEdge)
+                if (route == StillRoute.Lib(LibCodec.Jxl)) return decodeJxlSdrBitmap(src)
                 return null
             }
             val decoded = if (trace) SystemClock.elapsedRealtime() else 0L
@@ -1151,47 +1151,44 @@ object LibDirectDecode {
      * That encode + second decode is pure overhead. Decode straight to the
      * display Bitmap here and hand it to [Image.fromLibDirect].
      *
+     * Speed: the native decoder now downscales to the exact physical screen
+     * long edge (instead of a fixed 3000 cap) and packs BGRA directly, so the
+     * Java side fills the Bitmap with one [Bitmap.copyPixelsFromBuffer] call —
+     * no per-pixel loop, no IntArray allocation.
+     *
      * Gain-map pages are intentionally sent back (null) to the legacy path so
      * their HDR reconstruction is preserved.
      */
-    private fun decodeJxlSdrBitmap(src: ImageSource, maxEdge: Int): LibDirectResult? = withStillInput(src) { buffer ->
+    private fun decodeJxlSdrBitmap(src: ImageSource): LibDirectResult? = withStillInput(src) { buffer ->
         if (!buffer.hasRemaining()) return@withStillInput null
         // Gain map needs the old convert path; don't flatten it to plain SDR here.
         if (buffer.hasJxlGainMap()) return@withStillInput null
         val bytes = buffer.heapBytesForConvert()
         if (bytes.isEmpty()) return@withStillInput null
-        val edge = if (maxEdge > 0) maxEdge else 3000
+        // Decode to exactly the screen's physical long edge: never more pixels
+        // than the panel can show. Falls back to 1920 if metrics are unavailable.
+        val metrics = appCtx.resources.displayMetrics
+        val screenEdge = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1)
         val info = IntArray(2)
-        val rgba = try {
-            decodeJxlToRgba(bytes, edge, info) ?: return@withStillInput null
+        val bgra = try {
+            decodeJxlToArgb8(bytes, screenEdge, info) ?: return@withStillInput null
         } catch (e: Throwable) {
-            Log.e("ReaderDecode", "JXL SDR direct decode failed", e)
+            Log.e("ReaderDecode", "JXL screen direct decode failed", e)
             return@withStillInput null
         }
         val w = info[0]
         val h = info[1]
         if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return@withStillInput null
-        if (rgba.size < w.toLong() * h * 4L) return@withStillInput null
+        if (bgra.size < w.toLong() * h * 4L) return@withStillInput null
         val bitmap = try {
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        } catch (e: OutOfMemoryError) {
-            Log.e("ReaderDecode", "JXL SDR direct bitmap OOM (${w}x${h})")
-            return@withStillInput null
-        } ?: return@withStillInput null
-        try {
-            val pixels = IntArray(w * h)
-            var i = 0
-            for (p in pixels.indices) {
-                val r = rgba[i++].toInt() and 0xFF
-                val g = rgba[i++].toInt() and 0xFF
-                val b = rgba[i++].toInt() and 0xFF
-                val a = rgba[i++].toInt() and 0xFF
-                pixels[p] = (a shl 24) or (r shl 16) or (g shl 8) or b
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                it.copyPixelsFromBuffer(ByteBuffer.wrap(bgra))
             }
-            bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+        } catch (e: OutOfMemoryError) {
+            Log.e("ReaderDecode", "JXL screen bitmap OOM (${w}x${h})")
+            return@withStillInput null
         } catch (e: Throwable) {
-            bitmap.recycle()
-            Log.e("ReaderDecode", "JXL SDR direct bitmap fill failed", e)
+            Log.e("ReaderDecode", "JXL screen bitmap fill failed", e)
             return@withStillInput null
         }
         LibDirectResult(

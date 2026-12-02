@@ -18,16 +18,27 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.0.3-tv** |
-| versionCode（内部） | **52** |
+| versionName（用户可见） | **1.0.4-tv** |
+| versionCode（内部） | **53** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
-| 最新 APK | `/workspace/LocalViewer-TV-v1.0.3-mirror-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
-| 大小 | 见第 8.1 节（R8 压缩后显著减小） |
-| 光鸭状态 | 1.0.2 已上传至 `myprom/LocalViewer-TV-Android9/1.0.2/`；**1.0.3 待发布**（发布规则见第 7 节） |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.0.4-screen-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 大小 | arm64 58 MB / armeabi 49 MB（R8 压缩） |
+| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；**1.0.4 待发布**（规则见第 7 节） |
 
-**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 52。
+**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 53。
 
-历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → **1.0.3-tv(c52, WebDAV zip 磁盘镜像加速)**。
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → **1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环)**。
+
+### 2.1 JXL 软解提速（1.0.4，用户 2026-12-02 决策）
+
+背景：1.0.3 的磁盘镜像解决了 WebDAV I/O 往返，但用户实测翻页仍慢。排查确认瓶颈在**解码**而非 I/O。用户一度提出「minSdk 升 13 + 硬件解码 + 只出 32 位」，经核实后否决：
+- **Android 系统全版本都不支持 JXL 硬解**（官方 ImageDecoder/MediaCodec 格式列表无 JXL；Chrome 155+ 的 JXL 支持是 Chromium 自带 libjxl 软解，非系统硬解）。minSdk 13 对 JXL 解码无帮助。
+- 32 位会禁用部分 native 直解路径（`Process.is64Bit()` 门槛），内存更紧；JXL 直解走 Rust jxl-rs，两个 ABI 都能用。
+
+最终方案（用户选「软解优化」+「严格屏幕分辨率」）：
+- `jxl_decode.rs::decode_jxl_argb8`：JXL 先用解码器 2 幂降采样到 ≥ 屏幕长边，再做一次 box area 缩放**精确**到屏幕物理长边；同一次遍历把 RGBA 打包成 **BGRA（小端 ARGB_8888 内存序）**。
+- JNI `decodeJxlToArgb8` → Kotlin `decodeJxlSdrBitmap` 用 `Bitmap.copyPixelsFromBuffer` 一次填充，**彻底删除 2400 万次 Java 逐像素循环**（旧 `decodeJxlToRgba` 保留给 HdrConvertCache 的 warmup 用）。
+- 目标分辨率取 `displayMetrics` 长边（不再固定 3000）；不会超过屏幕像素，解码耗时与内存近似按像素数下降。
 
 ### 2.1 v1.0.3 WebDAV zip 加速（2026-12-02）
 用户反馈：同样硬件，WebDAV 读 zip 内 JXL 仍远慢于 CloudDrive2；痛点是**连续翻页**（首屏慢可接受）。根因：云端是 FUSE 挂载（内核页缓存+顺序预读，零网络往返），而 App 每个 EOCD/CD/member seek 都是一次 HTTP 206 Range GET。采用 A+C 组合：

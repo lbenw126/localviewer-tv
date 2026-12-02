@@ -626,3 +626,131 @@ pub fn decode_jxl_rgba8(data: &[u8], max_edge: u32) -> Option<(Vec<u8>, u32, u32
     }
     Some((rgba, w, h))
 }
+
+/// Decode straight into an Android ARGB_8888-compatible pixel buffer, downscaled
+/// so the long edge exactly equals `target_edge` (0 = keep source size).
+///
+/// The JXL decoder can only downsample by powers of two, so to hit an arbitrary
+/// screen edge we decode at the largest power-of-two factor still >= target,
+/// then do one final area-average box downscale to the exact target. RGBA is
+/// packed into BGRA byte order (little-endian ARGB_8888) in the same pass, so
+/// the caller can hand the bytes straight to Bitmap.copyPixelsFromBuffer with
+/// no per-pixel loop and no intermediate arrays.
+///
+/// Returns (bgra, width, height).
+pub fn decode_jxl_argb8(data: &[u8], target_edge: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut info = Info::default();
+    let decoder = unsafe { jxl_rs_open(data.as_ptr(), data.len(), &mut info, false) };
+    if decoder.is_null() {
+        return None;
+    }
+    let src_w = info.width;
+    let src_h = info.height;
+    if src_w == 0 || src_h == 0 || src_w > 16384 || src_h > 16384 {
+        unsafe { jxl_rs_close(decoder) };
+        return None;
+    }
+
+    // Choose the largest power-of-two decoder downsample whose output long edge
+    // is still >= target, so the decoder itself does most of the pixel reduction.
+    let long = src_w.max(src_h);
+    let mut factor: u8 = 0;
+    if target_edge > 0 {
+        while factor < 3 && ((long + (1u32 << (factor + 1)) - 1) >> (factor + 1)) >= target_edge {
+            factor += 1;
+        }
+    }
+    let mut w = src_w;
+    let mut h = src_h;
+    if factor > 0 {
+        let mut nw = w;
+        let mut nh = h;
+        if unsafe { jxl_rs_set_downsample(&mut *decoder, factor, &mut nw, &mut nh) } {
+            w = nw;
+            h = nh;
+        } else {
+            unsafe { jxl_rs_close(decoder) };
+            return None;
+        }
+    }
+    if !unsafe { jxl_rs_set_format(&mut *decoder, 0, false) } {
+        unsafe { jxl_rs_close(decoder) };
+        return None;
+    }
+    let n = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut rgba = vec![0u8; n];
+    let mut duration = 0.0f64;
+    let rc = unsafe {
+        jxl_rs_next(
+            &mut *decoder,
+            data.as_ptr(),
+            data.len(),
+            rgba.as_mut_ptr(),
+            rgba.len(),
+            std::ptr::null_mut(),
+            0,
+            &mut duration,
+        )
+    };
+    unsafe { jxl_rs_close(decoder) };
+    if rc != 0 && rc != 1 {
+        return None;
+    }
+
+    // Exact target long edge (power-of-two decode may leave us slightly above).
+    let (out_w, out_h) = if target_edge == 0 || w.max(h) <= target_edge {
+        (w, h)
+    } else {
+        let scale = target_edge as f32 / w.max(h) as f32;
+        (
+            ((w as f32 * scale).round() as u32).max(1),
+            ((h as f32 * scale).round() as u32).max(1),
+        )
+    };
+
+    if out_w == w && out_h == h {
+        // No final rescale needed; just repack RGBA -> BGRA.
+        let mut bgra = vec![0u8; n];
+        for (d, s) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        return Some((bgra, out_w, out_h));
+    }
+
+    // Area-average box downscale to exact target, packing BGRA in the same pass.
+    let mut bgra = vec![0u8; (out_w as usize).checked_mul(out_h as usize)?.checked_mul(4)?];
+    let x_ratio = w as f32 / out_w as f32;
+    let y_ratio = h as f32 / out_h as f32;
+    for oy in 0..out_h {
+        let sy0 = (oy as f32 * y_ratio) as u32;
+        let sy1 = (((oy + 1) as f32 * y_ratio) as u32).max(sy0 + 1).min(h);
+        for ox in 0..out_w {
+            let sx0 = (ox as f32 * x_ratio) as u32;
+            let sx1 = (((ox + 1) as f32 * x_ratio) as u32).max(sx0 + 1).min(w);
+            let (mut r, mut g, mut b, mut a, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in sy0..sy1 {
+                let row = sy as usize * w as usize * 4;
+                for sx in sx0..sx1 {
+                    let p = row + sx as usize * 4;
+                    r += rgba[p] as u32;
+                    g += rgba[p + 1] as u32;
+                    b += rgba[p + 2] as u32;
+                    a += rgba[p + 3] as u32;
+                    count += 1;
+                }
+            }
+            let d = (oy as usize * out_w as usize + ox as usize) * 4;
+            bgra[d] = (b / count) as u8;
+            bgra[d + 1] = (g / count) as u8;
+            bgra[d + 2] = (r / count) as u8;
+            bgra[d + 3] = (a / count) as u8;
+        }
+    }
+    Some((bgra, out_w, out_h))
+}

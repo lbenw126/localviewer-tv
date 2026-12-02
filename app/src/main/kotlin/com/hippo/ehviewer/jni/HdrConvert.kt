@@ -347,6 +347,9 @@ internal external fun convertJxlBufferToUltraHdr(input: java.nio.ByteBuffer, out
  * the native C++ HDR codec chain is disabled. */
 internal external fun decodeJxlToRgba(input: ByteArray, maxEdge: Int, outInfo: IntArray): ByteArray?
 
+/** JXL SDR TV direct decode: exact screen-edge downscale + BGRA (ARGB_8888) bytes. */
+internal external fun decodeJxlToArgb8(input: ByteArray, targetEdge: Int, outInfo: IntArray): ByteArray?
+
 internal external fun convertAvifBufferToUltraHdr(input: java.nio.ByteBuffer, outputPath: String): Int
 internal external fun convertJpeg2000BufferToUltraHdr(input: java.nio.ByteBuffer, outputPath: String): Int
 internal external fun probeAvifBufferHdrKind(input: java.nio.ByteBuffer): Int
