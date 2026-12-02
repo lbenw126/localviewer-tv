@@ -3,6 +3,7 @@ package com.hippo.ehviewer.webdav
 import com.ehviewer.core.database.model.WebDavSourceEntity
 import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.library.ArchiveByteSource
+import com.hippo.ehviewer.library.MirroredArchiveByteSource
 import com.hippo.ehviewer.library.ReadAheadArchiveByteSource
 import com.hippo.ehviewer.library.RemoteArchiveOpen
 import com.hippo.ehviewer.library.RemoteRangeNotSupportedException
@@ -48,6 +49,13 @@ class WebDavArchiveByteSource(
      * (e.g. [com.hippo.ehviewer.library.BlockCacheArchiveByteSource]) owns caching.
      */
     readahead: Boolean = true,
+    /**
+     * Whole-file disk mirror for stream ZIP/CBZ. Turns per-seek HTTP Range GETs
+     * into local reads once the background mirror catches up. Off for documents /
+     * covers / size probes. The stat + mirror acquire is lazy (first IO read) so
+     * construction stays main-thread safe.
+     */
+    mirror: Boolean = false,
 ) : ArchiveByteSource {
     private val inner: ArchiveByteSource = run {
         val zipMember = ZipAsDirListing.zipMemberPath(remoteRelativeFile)
@@ -63,6 +71,7 @@ class WebDavArchiveByteSource(
                     sequentialWindow = sequentialWindow,
                     stickySession = stickySession,
                     readahead = readahead,
+                    mirror = false,
                 )
             }
         } else {
@@ -73,7 +82,7 @@ class WebDavArchiveByteSource(
                 stickySession,
                 knownSize,
             )
-            if (readahead) {
+            val ranged = if (readahead) {
                 ReadAheadArchiveByteSource(
                     inner = raw,
                     sequentialWindow = sequentialWindow,
@@ -82,6 +91,41 @@ class WebDavArchiveByteSource(
                 )
             } else {
                 raw
+            }
+            if (mirror) {
+                MirroredArchiveByteSource(
+                    inner = ranged,
+                    mirrorProvider = {
+                        val stat = try {
+                            runBlocking {
+                                WebDavClient.fileStatOrNull(
+                                    source,
+                                    password,
+                                    RemoteArchiveOpen.normalizeRemoteRelative(remoteRelativeFile),
+                                    stickySession,
+                                )
+                            }
+                        } catch (e: Throwable) {
+                            null
+                        }
+                        val mirrorKey = WebDavMirrorCache.cacheKey(
+                            source,
+                            RemoteArchiveOpen.normalizeRemoteRelative(remoteRelativeFile),
+                            stat,
+                        )
+                        val entry = WebDavMirrorCache.acquire(
+                            mirrorKey,
+                            source,
+                            password,
+                            RemoteArchiveOpen.normalizeRemoteRelative(remoteRelativeFile),
+                            stat,
+                        )
+                        if (entry != null) WebDavMirrorCache.trim()
+                        entry
+                    },
+                )
+            } else {
+                ranged
             }
         }
     }

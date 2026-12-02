@@ -390,6 +390,13 @@ suspend inline fun <T> useStreamArchivePageLoader(
                      * convert concurrency never exceeds the interactive path.
                      */
                     private fun scheduleWarmup(index: Int, primary: Path) {
+                        // Lib-direct mode decodes the original JXL straight to a Bitmap.
+                        // resolvePagePath() then prefers that original and ignores the
+                        // Coil-ready JPEG sibling, so warming it is pure waste — and with
+                        // persistTo=primary (network cache off) it would even overwrite the
+                        // original the reader needs. Skip the encode entirely; on TV the
+                        // software JPEG encode is a real CPU cost per page.
+                        if (Settings.readerLibDirectBitmap.value) return
                         if (!getExtension(index).equals("jxl", ignoreCase = true)) return
                         val hint = "page.jxl"
                         val persistTo = if (Settings.disableReaderNetworkCache.value) primary else null

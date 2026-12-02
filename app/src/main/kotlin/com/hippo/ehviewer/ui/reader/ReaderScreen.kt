@@ -1870,6 +1870,9 @@ suspend inline fun <T> usePageLoader(args: ReaderScreenArgs, crossinline block: 
             preferSequential = !document,
             // Keep document I/O demand-driven; archive pipelines stay unchanged.
             pipeline = !document,
+            // Stream ZIP/CBZ: whole-file disk mirror turns per-seek Range GETs into
+            // local reads. Solid/TAR/documents keep the pure Range path.
+            mirror = !document && !solid && !tar,
         )
         if (document) {
             val documentFormat = when {

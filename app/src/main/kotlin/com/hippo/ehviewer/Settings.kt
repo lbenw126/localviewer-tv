@@ -775,6 +775,19 @@ object Settings : DataStorePreferences(null) {
     val webDavDownloadSlots = intPref("webdav_download_slots", 4)
 
     /**
+     * WebDAV stream ZIP/CBZ whole-file disk mirror. Background single GET downloads
+     * the archive to disk so page turns read locally instead of one HTTP Range GET
+     * per seek (CloudDrive2-like speed). Default on; no extra RAM use.
+     */
+    val webDavZipMirror = boolPref("webdav_zip_mirror", true)
+
+    /** Don't bother mirroring archives smaller than this (MiB). Default 8 MiB. */
+    val webDavMirrorMinSizeMb = intPref("webdav_mirror_min_size_mb", 8)
+
+    /** Max total disk for all WebDAV mirrors (MiB). Default 2048 (2 GB). */
+    val webDavMirrorQuotaMb = intPref("webdav_mirror_quota_mb", 2048)
+
+    /**
      * WebDAV: trust any TLS certificate / skip hostname verify (self-signed LAN HTTPS).
      * Default off — normal system trust for https://. Rebuilds [WebDavClient] on change.
      * Cleartext http:// is controlled by network security config (explicit http URLs only).

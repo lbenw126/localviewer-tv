@@ -18,16 +18,25 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.0.2-tv** |
-| versionCode（内部） | **51** |
+| versionName（用户可见） | **1.0.3-tv** |
+| versionCode（内部） | **52** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
-| 最新 APK | `/workspace/LocalViewer-TV-v1.0.2-r8-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.0.3-mirror-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
 | 大小 | 见第 8.1 节（R8 压缩后显著减小） |
-| 光鸭状态 | 已上传至 `myprom/LocalViewer-TV-Android9/1.0.2/`（**发布规则已变更，见第 7 节**） |
+| 光鸭状态 | 1.0.2 已上传至 `myprom/LocalViewer-TV-Android9/1.0.2/`；**1.0.3 待发布**（发布规则见第 7 节） |
 
-**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 50。
+**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 52。
 
-历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → **1.0.1-tv(c50, 新编号起点)**。
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → **1.0.3-tv(c52, WebDAV zip 磁盘镜像加速)**。
+
+### 2.1 v1.0.3 WebDAV zip 加速（2026-12-02）
+用户反馈：同样硬件，WebDAV 读 zip 内 JXL 仍远慢于 CloudDrive2；痛点是**连续翻页**（首屏慢可接受）。根因：云端是 FUSE 挂载（内核页缓存+顺序预读，零网络往返），而 App 每个 EOCD/CD/member seek 都是一次 HTTP 206 Range GET。采用 A+C 组合：
+
+- **A 磁盘镜像**（`webdav/WebDavMirrorCache.kt` + `library/MirroredArchiveByteSource.kt`）：打开 WebDAV zip 时后台单 GET 顺序下载整包到本地 `{dataDir}/cache/webdav_mirror/{key}.bin`；`readAt` 命中已镜像前缀走本地 `RandomAccessFile`，未就绪部分走原 Range 源补洞（不阻塞首屏）。**不吃内存**（仅 256 KiB buffer，无内存 LRU）。缓存键 = sha256(sourceId|path|size|mtime)，远端更新自动失效；LRU 上限默认 **2 GB**（`Settings.webDavMirrorQuotaMb`）；小于 8 MiB 的 zip 不镜像。开关 `Settings.webDavZipMirror`（默认开）。
+  - 复用 `WebDavClient.downloadMirrored`（单连接 GET + Range 续传 + 进度回调）。
+  - 接入点：`ReaderScreen.kt` WebDavStreamArchive 分支传 `mirror=!document&&!solid&&!tar`；`WebDavArchiveByteSource` 内懒加载（首次 IO read 才 stat+acquire，避免主线程网络）。
+- **C 直解去冗余**（`StreamArchivePageLoader.scheduleWarmup`）：直解开关 `readerLibDirectBitmap` 默认开，`resolvePagePath` 此时优先原始 jxl、忽略 warmup 生成的 jpg，故直解模式下跳过 JXL 的 `ensureCoilReady` JPEG 编码落盘（TV 软解 CPU 浪费；`persistTo=primary` 时甚至会覆盖 reader 需要的原文件）。直解关时保留预转换，避免首次翻页变慢。
+- 新增 Settings：`webDavZipMirror` / `webDavMirrorMinSizeMb` / `webDavMirrorQuotaMb`。
 
 ---
 
@@ -61,6 +70,9 @@ unzip -l <apk> | grep -oE "lib/(arm64-v8a|armeabi-v7a)/" | sort -u
 
 ### 3.4 GitHub
 - 仓库：`lbenw126/localviewer-tv`。remote URL 里嵌有 PAT（已脱敏，不写入本文档）；需要时从 `.git/config` 读取或让用户重新提供。
+- **2026-12-02 已重置为干净起点**：丢弃上游 10926 次提交历史，用 orphan root commit（单一提交，无父）force push 覆盖 main；删除旧 `v1.14.1-tv` Release/tag，新建 `v1.0.2-tv` Release 并上传两个 APK。从此仓库历史与版本号都从 TV 版重新开始。
+- **PAT 无 workflow scope**：不能通过 PAT 在仓库根 `.github/workflows/` 创建/更新文件（push 会被拒）。已从提交中移除根 workflows 并加入 `.gitignore`（`/.github/workflows/`，仅根目录）；vendor 子目录里的 workflow 不受限、保留。
+- 沙箱网络对 `github.com` 的 git 端点**间歇 502**（`zeroproxy.local` 代理），push/API 需多次重试才成功；`api.github.com` 带 UA 更稳。遇到 502 不要判定失败，重试即可。
 
 ---
 

@@ -880,6 +880,66 @@ object WebDavClient {
     }
 
     /**
+     * Sequentially mirror a whole remote file to a local file for random-access reads.
+     * Unlike [readRange] (one 206 GET per miss), this is a single sustained GET, which
+     * is the only way to approach CloudDrive2-style throughput on high-latency links.
+     *
+     * @param startOffset resume point; a Range header is sent only when > 0. The server
+     *   must honor it (206) or restart from zero, mirroring [downloadFilePrefix] semantics.
+     * @param onProgress called with the absolute byte count written so far, so the
+     *   mirror entry can expose a monotonic "mirrored up to" watermark to readers.
+     */
+    suspend fun downloadMirrored(
+        source: WebDavSourceEntity,
+        password: String,
+        relativeFilePath: String,
+        file: java.io.File,
+        startOffset: Long = 0L,
+        onProgress: (Long) -> Unit = {},
+    ): Unit = withIOContext {
+        val downloadContext = coroutineContext
+        downloadGate().withPermit {
+            withTransportRetry {
+                val url = absoluteUrl(source, relativeFilePath)
+                val auth = basicAuthHeader(source.username, password)
+                http().prepareGet(url) {
+                    timeout {
+                        connectTimeoutMillis = DL_CONNECT_MS
+                        requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                        socketTimeoutMillis = DL_SOCKET_MS
+                    }
+                    attributes.put(connectionSource, WebDavGateway.sourceConfigKey(source))
+                    auth?.let { header(HttpHeaders.Authorization, it) }
+                    if (startOffset > 0L) header(HttpHeaders.Range, "bytes=$startOffset-")
+                }.execute { response ->
+                    val code = response.status.value
+                    // A resumed range must come back as 206 starting exactly at startOffset;
+                    // a plain 200 means the server ignored Range → rewrite from zero.
+                    val append = startOffset > 0L && code == 206
+                    check(code in 200..299) { "WebDAV mirror GET $code for $relativeFilePath" }
+                    val writeOffset = if (append) startOffset else 0L
+                    java.io.RandomAccessFile(file, "rw").use { raf ->
+                        raf.setLength(writeOffset)
+                        raf.seek(writeOffset)
+                        var written = writeOffset
+                        response.bodyAsChannel().toInputStream().use { input ->
+                            val buffer = ByteArray(256 * 1024)
+                            while (true) {
+                                downloadContext.ensureActive()
+                                val n = input.read(buffer)
+                                if (n <= 0) break
+                                raf.write(buffer, 0, n)
+                                written += n
+                                onProgress(written)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Stream a bounded file prefix through the normal browse/reader client and
      * [downloadGate]. Closing the response after [maxBytes] stops the remaining body.
      * This never touches the sticky external-player client or loopback HTTP.
