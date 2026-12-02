@@ -552,7 +552,7 @@ object Settings : DataStorePreferences(null) {
     val timeoutSpeed = intPref("timeout_speed_level", 6)
 
     /** Source files/pages to download or extract ahead of the reader anchor. */
-    val preloadImage = intPref("preload_image_3", 5)
+    val preloadImage = intPref("preload_image_4", 4)
 
     /**
      * Skip reader page-image writes: SMB/WebDAV folders, stream archives, and document
@@ -572,7 +572,7 @@ object Settings : DataStorePreferences(null) {
     val readerAllowNetworkCacheRaw = boolPref("reader_allow_network_cache_raw", true)
 
     /** Decoded images to keep ahead independently of [preloadImage]. */
-    val readerDecodeAhead = intPref("pref_reader_decode_ahead_2", 5)
+    val readerDecodeAhead = intPref("pref_reader_decode_ahead_3", 4)
 
     /**
      * Concurrent full-size decodes (lib-direct and platform high bit depth).

@@ -1212,9 +1212,17 @@ object LibDirectDecode {
     private fun cachedBitmapResult(bgra: ByteArray, w: Int, h: Int): LibDirectResult? {
         if (bgra.size < w.toLong() * h * 4L) return null
         val bitmap = try {
-            val view = ByteBuffer.wrap(bgra).order(ByteOrder.LITTLE_ENDIAN)
+            // v1.0.5 passed view.asIntBuffer() straight to copyPixelsFromBuffer.
+            // asIntBuffer() is a ByteBuffer view with hasArray() == false, and
+            // Bitmap.copyPixelsFromBuffer(IntBuffer) needs a real backing int[]
+            // on some platform versions -> hard crash (SIGSEGV / abort), not a
+            // catchable Java exception. Build a genuine int[] via a bulk native
+            // copy instead, then setPixels (the exact contract v1.0.3 used).
+            // asIntBuffer().get() is still one bulk copy: no Java per-pixel loop.
+            val pixels = IntArray(w * h)
+            ByteBuffer.wrap(bgra).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(pixels)
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
-                it.copyPixelsFromBuffer(view.asIntBuffer())
+                it.setPixels(pixels, 0, w, 0, 0, w, h)
             }
         } catch (e: OutOfMemoryError) {
             Log.e("ReaderDecode", "JXL screen bitmap OOM (${w}x${h})")

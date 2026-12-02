@@ -18,22 +18,27 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.0.5-tv** |
-| versionCode（内部） | **54** |
+| versionName（用户可见） | **1.0.6-tv** |
+| versionCode（内部） | **55** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
-| 最新 APK | `/workspace/LocalViewer-TV-v1.0.5-colorfix-speed-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.0.6-crashfix-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
 | 大小 | arm64 58 MB / armeabi 49 MB（R8 压缩） |
-| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（两个 ABI 已上传，2026-12-02 18:14） |
+| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（有闪退 bug，勿用）；1.0.6 在 `.../1.0.6/`（两个 ABI 已上传，2026-12-02 20:04） |
 
-**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 53。
+**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 55。
 
-历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → **1.0.5-tv(c54, 修颜色偏蓝 + 解码分辨率上限 1920 + 扩大预取 5 + JXL 解码结果落盘缓存)**。
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → 1.0.5-tv(c54, 修颜色偏蓝 + 分辨率上限 1920 + 预取 5 + 落盘缓存【**闪退，废弃**】) → **1.0.6-tv(c55, 修 1.0.5 打开图片闪退：setPixels 替代 asIntBuffer 直灌 + 预取回退 4)**。
 
-### 2.0 1.0.5 修复（用户 2026-12-02 反馈 1.0.4 颜色偏蓝 + 翻页仍慢）
-- **颜色偏蓝（bug，已修）**：1.0.4 用 `Bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(bgra))`，`ByteBuffer` 默认 BIG_ENDIAN，把 Rust 输出的 `[B,G,R,A]` 字节错读成非标准 0xAARRGGBB → 红蓝通道错位。改为 `ByteBuffer.wrap(bgra).order(LITTLE_ENDIAN).asIntBuffer()`，还原成标准 `0xAARRGGBB`（与旧版 setPixels 语义一致），仍是**一次 bulk copy、无 Java 逐像素循环**。核心逻辑在 `LibDirectDecode.cachedBitmapResult`。
+### 2.0 1.0.6 闪退修复（用户 2026-12-02 反馈 1.0.5 打开图片闪退）
+- **根因**：1.0.5 修颜色时用 `Bitmap.copyPixelsFromBuffer(view.asIntBuffer())`。`asIntBuffer()` 返回的 IntBuffer 是 ByteBuffer 的**视图**：heap-backed、既非 direct 也无 backing `int[]`（`hasArray()=false`）。`copyPixelsFromBuffer(IntBuffer)` 的 native 实现（`nativeCopyPixelsFromBuffer` 经 JNI 取数组地址）在此类 buffer 上拿到无效指针 → **SIGSEGV，进程直接崩溃**，Java 层的 `catch(Throwable)` 抓不住（这就是"闪退"而非"图片显示错误"）。v1.0.4 用 heap ByteBuffer 有 backing array 所以只颜色错、不崩。
+- **修复**：`LibDirectDecode.cachedBitmapResult` 改为 `val pixels = IntArray(w*h); ByteBuffer.wrap(bgra).order(LITTLE_ENDIAN).asIntBuffer().get(pixels); it.setPixels(pixels, 0, w, 0, 0, w, h)`。`asIntBuffer().get(intArray)` 是**批量 native 拷贝**（无 Java 逐像素循环），setPixels 用真正的 int[] 数组（有 backing array，native 路径安全）。颜色语义与 1.0.3 一致（标准 0xAARRGGBB），既保住颜色修复又不闪退。
+- **预取回退到 4**：因新方案多了 `IntArray(w*h)` 分配（1920 长边约 10 MB），把 `preloadImage`/`readerDecodeAhead` 从 5 降到 4（key 改名 `preload_image_4`/`pref_reader_decode_ahead_3` 确保升级生效），降低内存峰值；仍高于 1.0.4 的 3。用户不接受增加 TV 内存。
+- **保留**：分辨率上限 1920、JXL 解码结果落盘缓存（1.0.5 引入，本身无闪退问题）。
+
+### 2.0b 1.0.5 修复（已被 1.0.6 取代，用户 2026-12-02 反馈 1.0.4 颜色偏蓝 + 翻页仍慢）
+- **颜色偏蓝（bug）**：1.0.4 用 `Bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(bgra))`，`ByteBuffer` 默认 BIG_ENDIAN，把 Rust 输出的 `[B,G,R,A]` 字节错读成非标准 0xAARRGGBB → 红蓝通道错位。1.0.5 改 asIntBuffer（LITTLE_ENDIAN）还原 0xAARRGGBB，但触发上述闪退；1.0.6 用 setPixels(int[]) 最终解决。
 - **解码分辨率上限**：1.0.4 按屏幕物理长边解码，4K TV 达到 3840 时软解过慢。新增 `TV_JXL_MAX_EDGE=1920`，`screenEdge = min(屏幕长边, 1920)`，像素数降约 4 倍，文字仍清晰。
-- **扩大预取窗口**：`preloadImage` 与 `readerDecodeAhead` 默认值 3→5；key 改名（`preload_image_3` / `pref_reader_decode_ahead_2`）确保老用户升级后生效。配合降分辨率，内存总量可控（用户不接受增加 TV 内存）。
-- **JXL 解码结果落盘缓存**（新文件 `image/hdr/JxlDecodeDiskCache.kt`）：解码后的 BGRA 字节按 `sha256(路径|size|edge|ver)` 落盘到 `{dataDir}/cache/jxl_decode_cache`，翻页命中直接读字节跳过软解，回翻/重开/内存位图被逐出时尤其有效。只缓存 PathSource（WebDAV/SMB zip 页面路径稳定），RAM 页跳过。1.5 GiB LRU（按 mtime 淘汰到 90%）。**内存不增加**：load 只分配一份 w*h*4 字节，与原生解码本就要分配的一样；save 异步 off critical path。
+- **JXL 解码结果落盘缓存**（新文件 `image/hdr/JxlDecodeDiskCache.kt`）：解码后的 BGRA 字节按 `sha256(路径|size|edge|ver)` 落盘到 `{dataDir}/cache/jxl_decode_cache`，翻页命中直接读字节跳过软解，回翻/重开/内存位图被逐出时尤其有效。只缓存 PathSource（WebDAV/SMB zip 页面路径稳定），RAM 页跳过。1.5 GiB LRU（按 mtime 淘汰到 90%）。load 只分配一份 w*h*4 字节；save 异步 off critical path。
 
 ### 2.1 JXL 软解提速（1.0.4，用户 2026-12-02 决策）
 
