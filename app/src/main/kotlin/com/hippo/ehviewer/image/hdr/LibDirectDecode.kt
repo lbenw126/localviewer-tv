@@ -54,6 +54,7 @@ import com.hippo.ehviewer.util.HdrDisplayInfo
 import java.io.File
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -1159,39 +1160,70 @@ object LibDirectDecode {
      * Gain-map pages are intentionally sent back (null) to the legacy path so
      * their HDR reconstruction is preserved.
      */
-    private fun decodeJxlSdrBitmap(src: ImageSource): LibDirectResult? = withStillInput(src) { buffer ->
-        if (!buffer.hasRemaining()) return@withStillInput null
-        // Gain map needs the old convert path; don't flatten it to plain SDR here.
-        if (buffer.hasJxlGainMap()) return@withStillInput null
-        val bytes = buffer.heapBytesForConvert()
-        if (bytes.isEmpty()) return@withStillInput null
-        // Decode to exactly the screen's physical long edge: never more pixels
-        // than the panel can show. Falls back to 1920 if metrics are unavailable.
+    /** Long-edge ceiling for TV JXL soft-decode. 4K panels otherwise force a
+     * 3840-wide decode that is far too slow on weak TV CPUs; 1920 keeps text
+     * legible while cutting decoded pixels (and decode time) by ~4x. */
+    private const val TV_JXL_MAX_EDGE = 1920
+
+    private fun decodeJxlSdrBitmap(src: ImageSource): LibDirectResult? {
+        // Resolve the decode edge before touching the source so the cache key
+        // matches what we would have decoded. Cap by TV_JXL_MAX_EDGE.
         val metrics = appCtx.resources.displayMetrics
-        val screenEdge = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1)
-        val info = IntArray(2)
-        val bgra = try {
-            decodeJxlToArgb8(bytes, screenEdge, info) ?: return@withStillInput null
-        } catch (e: Throwable) {
-            Log.e("ReaderDecode", "JXL screen direct decode failed", e)
-            return@withStillInput null
+        val screenEdge = maxOf(metrics.widthPixels, metrics.heightPixels)
+            .coerceAtLeast(1).coerceAtMost(TV_JXL_MAX_EDGE)
+
+        val cacheKey = JxlDecodeDiskCache.keyFor(src, screenEdge)
+        if (cacheKey != null) {
+            JxlDecodeDiskCache.load(cacheKey)?.let { cached ->
+                cachedBitmapResult(cached.bytes, cached.w, cached.h)?.let { return it }
+            }
         }
-        val w = info[0]
-        val h = info[1]
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return@withStillInput null
-        if (bgra.size < w.toLong() * h * 4L) return@withStillInput null
+
+        return withStillInput(src) { buffer ->
+            if (!buffer.hasRemaining()) return@withStillInput null
+            // Gain map needs the old convert path; don't flatten it to plain SDR here.
+            if (buffer.hasJxlGainMap()) return@withStillInput null
+            val bytes = buffer.heapBytesForConvert()
+            if (bytes.isEmpty()) return@withStillInput null
+            val info = IntArray(2)
+            val bgra = try {
+                decodeJxlToArgb8(bytes, screenEdge, info) ?: return@withStillInput null
+            } catch (e: Throwable) {
+                Log.e("ReaderDecode", "JXL screen direct decode failed", e)
+                return@withStillInput null
+            }
+            val w = info[0]
+            val h = info[1]
+            if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return@withStillInput null
+            if (bgra.size < w.toLong() * h * 4L) return@withStillInput null
+            // Persist off the critical path so a revisit skips the soft decode.
+            if (cacheKey != null) JxlDecodeDiskCache.saveAsync(cacheKey, bgra, w, h)
+            cachedBitmapResult(bgra, w, h)
+        }
+    }
+
+    /**
+     * Fill an ARGB_8888 bitmap from BGRA bytes. The native decoder emits bytes in
+     * B,G,R,A order (= little-endian 0xAARRGGBB). Using [ByteBuffer.asIntBuffer]
+     * with LITTLE_ENDIAN reproduces the standard 0xAARRGGBB int that setPixels
+     * expects, with one bulk copy and no Java per-pixel loop. Passing the raw
+     * ByteBuffer directly (v1.0.4) was interpreted BIG_ENDIAN and swapped R/B.
+     */
+    private fun cachedBitmapResult(bgra: ByteArray, w: Int, h: Int): LibDirectResult? {
+        if (bgra.size < w.toLong() * h * 4L) return null
         val bitmap = try {
+            val view = ByteBuffer.wrap(bgra).order(ByteOrder.LITTLE_ENDIAN)
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
-                it.copyPixelsFromBuffer(ByteBuffer.wrap(bgra))
+                it.copyPixelsFromBuffer(view.asIntBuffer())
             }
         } catch (e: OutOfMemoryError) {
             Log.e("ReaderDecode", "JXL screen bitmap OOM (${w}x${h})")
-            return@withStillInput null
+            return null
         } catch (e: Throwable) {
             Log.e("ReaderDecode", "JXL screen bitmap fill failed", e)
-            return@withStillInput null
+            return null
         }
-        LibDirectResult(
+        return LibDirectResult(
             bitmap = bitmap,
             isHdrContent = false,
             contentHdrBoost = 1f,

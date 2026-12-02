@@ -18,16 +18,22 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.0.4-tv** |
-| versionCode（内部） | **53** |
+| versionName（用户可见） | **1.0.5-tv** |
+| versionCode（内部） | **54** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
-| 最新 APK | `/workspace/LocalViewer-TV-v1.0.4-screen-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.0.5-colorfix-speed-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
 | 大小 | arm64 58 MB / armeabi 49 MB（R8 压缩） |
-| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；**1.0.4 待发布**（规则见第 7 节） |
+| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（两个 ABI 已上传，2026-12-02 18:14） |
 
 **版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 53。
 
-历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → **1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环)**。
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → **1.0.5-tv(c54, 修颜色偏蓝 + 解码分辨率上限 1920 + 扩大预取 5 + JXL 解码结果落盘缓存)**。
+
+### 2.0 1.0.5 修复（用户 2026-12-02 反馈 1.0.4 颜色偏蓝 + 翻页仍慢）
+- **颜色偏蓝（bug，已修）**：1.0.4 用 `Bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(bgra))`，`ByteBuffer` 默认 BIG_ENDIAN，把 Rust 输出的 `[B,G,R,A]` 字节错读成非标准 0xAARRGGBB → 红蓝通道错位。改为 `ByteBuffer.wrap(bgra).order(LITTLE_ENDIAN).asIntBuffer()`，还原成标准 `0xAARRGGBB`（与旧版 setPixels 语义一致），仍是**一次 bulk copy、无 Java 逐像素循环**。核心逻辑在 `LibDirectDecode.cachedBitmapResult`。
+- **解码分辨率上限**：1.0.4 按屏幕物理长边解码，4K TV 达到 3840 时软解过慢。新增 `TV_JXL_MAX_EDGE=1920`，`screenEdge = min(屏幕长边, 1920)`，像素数降约 4 倍，文字仍清晰。
+- **扩大预取窗口**：`preloadImage` 与 `readerDecodeAhead` 默认值 3→5；key 改名（`preload_image_3` / `pref_reader_decode_ahead_2`）确保老用户升级后生效。配合降分辨率，内存总量可控（用户不接受增加 TV 内存）。
+- **JXL 解码结果落盘缓存**（新文件 `image/hdr/JxlDecodeDiskCache.kt`）：解码后的 BGRA 字节按 `sha256(路径|size|edge|ver)` 落盘到 `{dataDir}/cache/jxl_decode_cache`，翻页命中直接读字节跳过软解，回翻/重开/内存位图被逐出时尤其有效。只缓存 PathSource（WebDAV/SMB zip 页面路径稳定），RAM 页跳过。1.5 GiB LRU（按 mtime 淘汰到 90%）。**内存不增加**：load 只分配一份 w*h*4 字节，与原生解码本就要分配的一样；save 异步 off critical path。
 
 ### 2.1 JXL 软解提速（1.0.4，用户 2026-12-02 决策）
 
@@ -74,7 +80,7 @@ unzip -l <apk> | grep -oE "lib/(arm64-v8a|armeabi-v7a)/" | sort -u
 
 ### 3.3 光鸭上传
 - Skill 目录：`/root/.codebuddy/skills/guangyapan-drive`，先 `node bin/guangyapan.mjs prepare`。
-- 固定参数：`--skill-version 1.0.3+28 --agent-name WorkBuddy --agent-instance-id 1d7158a4-ee93-480f-af55-d3e383419b08`，环境变量 `GUANGYAPAN_DRIVE_LOGIN_MODE=device`。
+- 固定参数：`--skill-version 1.0.3+28 --agent-name WorkBuddy --agent-instance-id 2be6ae39-0377-4189-b5fd-85b4d1de9b6b`（实例 ID 存在 `/root/.codebuddy/guangyapan_drive_instance_id`，**每次从该文件读取**，不要写死），环境变量 `GUANGYAPAN_DRIVE_LOGIN_MODE=device`。
 - 目标目录 ID：`1974808330131128350`（`myprom/LocalViewer-TV-Android9`）。
 - 流程：`login-status` 确认 → `run`（scene=upload，operations 里 `local_path` + `remote_parent_id`，request_id/user_task_id 用 UUID）→ `status --batch-id` 轮询到 `batch_state=SUCCEEDED`。
 - **二维码登录**：若登录失效需重新扫码，用 `present_files` / 内联 widget / `mobile_share_image` 把码显示给用户（用户曾反馈看不到码）。
