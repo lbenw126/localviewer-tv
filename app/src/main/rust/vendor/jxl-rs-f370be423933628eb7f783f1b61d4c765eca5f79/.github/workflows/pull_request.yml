@@ -1,0 +1,327 @@
+# Copyright (c) the JPEG XL Project Authors. All rights reserved.
+#
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
+# Workflow to run pull-requests specific checks.
+
+name: PR
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Run source tests: author list, copyright notice and merge conflicts.
+  source_checks:
+    runs-on: [ubuntu-latest]
+    steps:
+    - name: Checkout the source
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        persist-credentials: false
+    - name: Check source code
+      run:
+        ./ci/pull_request_checks.sh
+
+  authors:
+    runs-on: [ubuntu-latest]
+    continue-on-error: true
+    steps:
+    - name: Checkout the source
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        persist-credentials: false
+    - name: Check AUTHORS file
+      run:
+        ./ci/author_check.sh
+
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install latest rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: rustfmt
+
+
+      - name: Cargo fmt (check)
+        run: cargo +nightly fmt --all -- --check
+
+  clippy:
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [all, none]
+        os: [ubuntu-24.04-arm, ubuntu-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install latest rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+        with:
+          prefix-key: ${{ matrix.os }}-clippy-${{ matrix.features }}
+
+
+      - name: Clippy with all features
+        if: ${{ matrix.features == 'all' }}
+        run: cargo clippy --release --all-targets --all-features --tests --all -- -D warnings
+
+      - name: Clippy with no features
+        if: ${{ matrix.features == 'none' }}
+        run: cargo clippy --release --all-targets --no-default-features --tests --all -- -D warnings
+
+  test:
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-latest]
+        simd: [none]
+        include:
+          - os: ubuntu-latest
+            simd: sse42
+          - os: ubuntu-latest
+            simd: avx
+          - os: ubuntu-latest
+            simd: avx512
+          - os: ubuntu-24.04-arm
+            simd: neon
+          - os: ubuntu-latest
+            simd: simd128
+            target: wasm32-wasip1
+            wasm_features: +simd128,+relaxed-simd
+          - os: ubuntu-latest
+            simd: simd128
+            target: wasm32-wasip1
+            wasm_features: +simd128
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install latest rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install wasmtime
+        if: ${{ matrix.target == 'wasm32-wasip1' }}
+        uses: bytecodealliance/actions/wasmtime/setup@v1
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+        with:
+          prefix-key: ${{ matrix.os }}-test-${{ matrix.simd }}
+
+      - name: Tests with SIMD feature ${{ matrix.simd }}
+        if: ${{ matrix.simd != 'none' && !matrix.target }}
+        run: cargo test --release --all --no-fail-fast --no-default-features --features ${{ matrix.simd }}
+
+      - name: Tests with SIMD feature ${{ matrix.simd }} (wasm ${{ matrix.wasm_features }})
+        if: ${{ matrix.target == 'wasm32-wasip1' }}
+        env:
+          RUSTFLAGS: -C target-feature=${{ matrix.wasm_features }}
+        run: |
+          cargo test --release --workspace --exclude jxl_cli --exclude jxl_cms --no-fail-fast --no-default-features --features ${{ matrix.simd }} --target ${{ matrix.target }} -- \
+            --skip tirr_photo \
+            --skip huge_image \
+            --skip fuzzer_smallbuffer
+
+      - name: Tests with no features
+        if: ${{ matrix.simd == 'none' }}
+        run: cargo test --release --all --no-fail-fast --no-default-features
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout the source
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        persist-credentials: false
+
+    - name: Install latest rust toolchain
+      uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+    - name: Rust cache
+      uses: Swatinem/rust-cache@23bce251a8cd2ffc3c1075eaa2367cf899916d84 # v2.7.3
+
+    - name: Install llvm-cov
+      run: cargo +stable install cargo-llvm-cov --locked
+
+    - name: Build and gather coverage
+      run: cargo llvm-cov --no-report --release
+
+    - name: Generate JSON report
+      run: cargo llvm-cov report --json --release --output-path=coverage.json
+
+    - name: Distill summary
+      run: ./ci/coverage_summary.py >> $GITHUB_STEP_SUMMARY
+
+    - name: Generate HTML report
+      run: cargo llvm-cov report --html --release --output-dir=coverage_html
+
+    - name: Upload HTML report
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: coverage_report
+        path: ./coverage_html/html
+
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout the source
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        persist-credentials: false
+
+    - name: Checkout bench
+      uses: actions/checkout@61b9e3751b92087fd0b06925ba6dd6314e06f089 # master
+      with:
+        repository: libjxl/bench
+        path: bench      
+        fetch-depth: 1
+        persist-credentials: false
+
+    - name: Fix bench dependencies
+      run: |
+        ( cd bench && git submodule update --recursive --init --depth 1 --recommend-shallow third_party/conformance )
+        ( cd bench/third_party && rm -rf jxl-rs && ln -s "${GITHUB_WORKSPACE}" jxl-rs )
+
+    - name: Cache conformance objects
+      id: cache-conformance
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: bench/third_party/conformance/.objects
+        key: conformance-objects
+
+    - name: Update conformance objects
+      run: bash bench/third_party/conformance/scripts/download_and_symlink_using_curl.sh
+
+    - name: Install latest rust toolchain
+      uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      with:
+        components: clippy, rustfmt
+
+    - name: Rust cache
+      uses: Swatinem/rust-cache@23bce251a8cd2ffc3c1075eaa2367cf899916d84 # v2.7.3
+
+    - name: Build jxl_cli
+      run: cargo build --release --bin jxl_cli
+
+    - name: Setup python3
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      with:
+        python-version: '3.x'
+    
+    - name: Install Python dependencies
+      run: pip install numpy apng pypng
+
+    - name: Update apt
+      run: sudo apt update
+
+    - name: Install binary dependencies
+      run: sudo apt install imagemagick
+
+    - name: Run jxl-rs conformance tests with ICC
+      id: icc_conformance
+      run: python3 ./bench/third_party/conformance/scripts/conformance.py --decoder "python3 ${GITHUB_WORKSPACE}/bench/scripts/wrap_jxl-rs.py --decoder ' ${GITHUB_WORKSPACE}/bench/third_party/jxl-rs/target/release/jxl_cli %s %s --icc-out %s'" --corpus ${GITHUB_WORKSPACE}/bench/third_party/conformance/testcases/main_level5.txt --results=${GITHUB_WORKSPACE}/bench/docs/dumps/dump_jxl-rs.json --lax
+
+    - name: Run jxl-rs conformance tests wrapped in PNG
+      id: png_conformance
+      run: python3 ./bench/third_party/conformance/scripts/conformance.py --decoder "python3 ${GITHUB_WORKSPACE}/bench/scripts/wrap_png.py --decoder ' ${GITHUB_WORKSPACE}/bench/third_party/jxl-rs/target/release/jxl_cli --override-bitdepth=16 %s %s '" --corpus ${GITHUB_WORKSPACE}/bench/third_party/conformance/testcases/main_level5.txt --results=${GITHUB_WORKSPACE}/bench/docs/dumps/dump_jxl-rs_via_png.json --lax
+      continue-on-error: true
+
+    - name: Export step summary
+      run: ./ci/conformance_summary.py "${GITHUB_WORKSPACE}/bench/docs/dumps/dump_jxl-rs.json" "${GITHUB_WORKSPACE}/bench/docs/dumps/dump_jxl-rs_via_png.json" >> $GITHUB_STEP_SUMMARY
+
+    - name: Merge conformance report HTML
+      run: ./ci/merge_conformance_report.py "${GITHUB_WORKSPACE}/bench/docs" >> conformance_report.html
+
+    - name: Upload HTML report
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: conformance_report
+        path: conformance_report.html
+
+  shuttle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install latest rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+        with:
+          prefix-key: ubuntu-latest-shuttle
+
+      - name: Run Shuttle Concurrency Tests
+        run: cargo test --release --features shuttle shuttle
+
+  stack_usage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install latest rust toolchain with targets
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          targets: i686-unknown-linux-gnu, armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu
+
+      - name: Install linkers and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-i686-linux-gnu gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf llvm
+
+      - name: Setup python3
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.x'
+
+      - name: Install Python dependencies
+        run: pip install pyelftools
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@23bce251a8cd2ffc3c1075eaa2367cf899916d84 # v2.7.3
+        with:
+          prefix-key: ubuntu-latest-stack-usage
+
+      - name: Check cumulative stack usage (16 KiB threshold)
+        run: |
+          python3 ci/check_stack_usage.py --max-stack 16384 --summary-file "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,226 @@
+// Copyright (c) the JPEG XL Project Authors. All rights reserved.
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+use std::any::Any;
+use std::fmt::Display;
+use std::sync::Arc;
+
+use super::save::SaveStage;
+use super::stages::{DownsampleStage, ExtendToImageDimensionsStage};
+use super::{RenderPipelineInOutStage, RenderPipelineInPlaceStage};
+use crate::error::Result;
+use crate::image::{BufferRecycler, DataTypeTag, ImageDataType};
+use crate::render::ErasedLocalState;
+use crate::util::sync::atomic::AtomicBool;
+
+pub enum Stage<Buffer> {
+    InPlace(Box<dyn RunInPlaceStage<Buffer>>),
+    InOut(Box<dyn RunInOutStage<Buffer>>),
+    Downsample(DownsampleStage),
+    Save(SaveStage),
+    Extend(ExtendToImageDimensionsStage),
+}
+
+impl<Buffer: 'static> Stage<Buffer> {
+    pub(super) fn init_local_state(&self) -> Result<Option<Box<ErasedLocalState>>> {
+        match self {
+            Stage::InPlace(s) => s.init_local_state(),
+            Stage::InOut(s) => s.init_local_state(),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn shift(&self) -> (i8, i8) {
+        match self {
+            Stage::InOut(s) => {
+                let (x, y) = s.shift();
+                (x as i8, y as i8)
+            }
+            Stage::Downsample(s) => (-(s.shift() as i8), -(s.shift() as i8)),
+            _ => (0, 0),
+        }
+    }
+
+    pub(super) fn border(&self) -> (u8, u8) {
+        match self {
+            Stage::InOut(s) => s.border(),
+            _ => (0, 0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_size(&self, size: (usize, usize)) -> (usize, usize) {
+        match self {
+            Stage::Extend(e) => e.image_size,
+            _ => size,
+        }
+    }
+
+    pub(super) fn uses_channel(&self, c: usize) -> bool {
+        match self {
+            Stage::Extend(e) => c < e.num_channels,
+            Stage::InPlace(s) => s.uses_channel(c),
+            Stage::InOut(s) => s.uses_channel(c),
+            Stage::Downsample(s) => s.uses_channel(c),
+            Stage::Save(s) => s.uses_channel(c),
+        }
+    }
+    pub(super) fn input_type(&self, c: usize) -> DataTypeTag {
+        match self {
+            Stage::Extend(_) | Stage::Downsample(_) => DataTypeTag::F32,
+            Stage::InPlace(s) => s.ty(),
+            Stage::InOut(s) => s.input_type(),
+            Stage::Save(s) => s.input_type(c),
+        }
+    }
+    pub(super) fn output_type(&self) -> Option<DataTypeTag> {
+        match self {
+            Stage::InOut(s) => Some(s.output_type()),
+            Stage::Downsample(_) => Some(DataTypeTag::F32),
+            _ => None,
+        }
+    }
+}
+
+impl<Buffer> Display for Stage<Buffer> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stage::InOut(s) => write!(f, "{}", s),
+            Stage::Downsample(s) => write!(f, "{}", s),
+            Stage::InPlace(s) => write!(f, "{}", s),
+            Stage::Save(s) => write!(f, "{}", s),
+            Stage::Extend(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelInfo {
+    pub ty: DataTypeTag,
+    pub downsample: (u8, u8),
+}
+
+pub struct RenderPipelineShared<Buffer> {
+    pub channel_info: Vec<Vec<ChannelInfo>>,
+    /// Downsampling level of the final output channels.
+    pub channel_output_downsamples: Vec<u8>,
+    pub input_size: (usize, usize),
+    pub log_group_size: usize,
+    pub group_count: (usize, usize),
+    pub group_chan_complete: Vec<Vec<AtomicBool>>,
+    pub chunk_size: usize,
+    pub stages: Vec<Stage<Buffer>>,
+    pub extend_stage_index: Option<usize>,
+    pub channel_is_used: Vec<bool>,
+    pub buffer_recycler: Arc<BufferRecycler>,
+}
+
+impl<Buffer> RenderPipelineShared<Buffer> {
+    pub fn group_position(&self, group_id: usize) -> (usize, usize) {
+        (group_id % self.group_count.0, group_id / self.group_count.0)
+    }
+
+    pub fn group_offset(&self, group_id: usize) -> (usize, usize) {
+        let group = self.group_position(group_id);
+        (
+            group.0 << self.log_group_size,
+            group.1 << self.log_group_size,
+        )
+    }
+
+    pub fn group_size(&self, group_id: usize) -> (usize, usize) {
+        let goffset = self.group_offset(group_id);
+        (
+            self.input_size
+                .0
+                .min(goffset.0 + (1 << self.log_group_size))
+                - goffset.0,
+            self.input_size
+                .1
+                .min(goffset.1 + (1 << self.log_group_size))
+                - goffset.1,
+        )
+    }
+
+    pub fn num_channels(&self) -> usize {
+        self.channel_is_used.len()
+    }
+
+    pub fn num_used_channels(&self) -> usize {
+        self.channel_is_used.iter().filter(|x| **x).count()
+    }
+}
+
+pub trait PipelineBuffer {
+    type InPlaceExtraInfo;
+    type InOutExtraInfo;
+}
+
+pub trait InPlaceStage: Any + Display + Send + Sync {
+    fn init_local_state(&self) -> Result<Option<Box<ErasedLocalState>>>;
+    fn uses_channel(&self, c: usize) -> bool;
+    fn ty(&self) -> DataTypeTag;
+}
+
+pub trait RunInPlaceStage<Buffer: PipelineBuffer>: InPlaceStage {
+    fn run_stage_on(
+        &self,
+        info: Buffer::InPlaceExtraInfo,
+        buffers: &mut [&mut Buffer],
+        state: Option<&mut ErasedLocalState>,
+    );
+}
+
+impl<T: RenderPipelineInPlaceStage> InPlaceStage for T {
+    fn init_local_state(&self) -> Result<Option<Box<ErasedLocalState>>> {
+        self.init_local_state()
+    }
+    fn uses_channel(&self, c: usize) -> bool {
+        self.uses_channel(c)
+    }
+    fn ty(&self) -> DataTypeTag {
+        T::Type::DATA_TYPE_ID
+    }
+}
+
+pub trait InOutStage: Any + Display + Send + Sync {
+    fn init_local_state(&self) -> Result<Option<Box<ErasedLocalState>>>;
+    fn shift(&self) -> (u8, u8);
+    fn border(&self) -> (u8, u8);
+    fn uses_channel(&self, c: usize) -> bool;
+    fn input_type(&self) -> DataTypeTag;
+    fn output_type(&self) -> DataTypeTag;
+}
+
+impl<T: RenderPipelineInOutStage> InOutStage for T {
+    fn init_local_state(&self) -> Result<Option<Box<ErasedLocalState>>> {
+        self.init_local_state()
+    }
+    fn uses_channel(&self, c: usize) -> bool {
+        self.uses_channel(c)
+    }
+    fn shift(&self) -> (u8, u8) {
+        T::SHIFT
+    }
+    fn border(&self) -> (u8, u8) {
+        T::BORDER
+    }
+    fn input_type(&self) -> DataTypeTag {
+        T::InputT::DATA_TYPE_ID
+    }
+    fn output_type(&self) -> DataTypeTag {
+        T::OutputT::DATA_TYPE_ID
+    }
+}
+
+pub trait RunInOutStage<Buffer: PipelineBuffer>: InOutStage {
+    fn run_stage_on(
+        &self,
+        info: Buffer::InOutExtraInfo,
+        input_buffers: &[&Buffer],
+        output_buffers: &mut [Buffer],
+        state: Option<&mut ErasedLocalState>,
+    );
+}

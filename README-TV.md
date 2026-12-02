@@ -1,0 +1,76 @@
+# LocalViewer TV 版（Android 9 / Android TV）
+
+> **代码来源**：本项目基于 [zmz125000/LocalViewer](https://github.com/zmz125000/LocalViewer) 修改而来。
+> 在此感谢原作者及所有贡献者。本项目沿用上游的开源许可证（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。
+>
+> 本分支的目标是让 LocalViewer 能够安装运行在 **Android 9.0（API 28）的 Android TV 电视/盒子上**，
+> 并支持**遥控器（D-pad）操作**。
+
+---
+
+## 一、与上游项目的主要改动
+
+| # | 改动 | 说明 |
+|---|------|------|
+| 1 | **降低最低系统版本** | `minSdk` 从 31/32 降到 **28（Android 9.0）**；`settings.gradle.kts`、`app/build.gradle.kts`、`build-logic` 同步调整 |
+| 2 | **Android TV 遥控器适配** | 新增 `TvInitialFocus()` 初始焦点锚点、透明焦点框与方向键导航辅助（见 `.../ui/tv/TvFocus.kt`），在 `setMD3Content` 中接入 |
+| 3 | **Leanback 启动器支持** | Manifest 增加 `LEANBACK_LAUNCHER` 类别与 `android:banner`，可被 TV 桌面识别 |
+| 4 | **高版本 API 兼容修复** | `SDKUtils.kt` 中 `SdkExtensions.getExtensionVersion()` 加 API 30 版本守卫，修复 Android 9 打开图片时 `NoClassDefFoundError` 崩溃 |
+| 5 | **主题兼容** | API 31+ 才调用 `UiModeManager.setApplicationNightMode()` 与动态配色；Android 9 回退静态配色 |
+| 6 | **Manifest 冲突处理** | 为 `media3-ffmpeg` 添加 `tools:overrideLibrary`，解决其 minSdk 31 与项目 minSdk 28 的合并冲突 |
+| 7 | **精简原生依赖，支持离线编译** | 原项目原生依赖全部用 `git clone`（本环境代理拦截 git 协议）。改为预下载 tarball 到本地 `app/src/main/cpp/.deps_vendor/`，Rust 的 git 依赖 vendor 到 `app/src/main/rust/vendor/`，并配置 rsproxy 镜像 |
+| 8 | **关闭重型 HDR 编解码链** | 关闭 JXR / AVIF / UltraHDR / Raw / HEVC 的 C++ 编解码链（走轻量 stub），大幅缩短依赖链，使 Android 9 上可编译 |
+| 9 | **JXL 精简 SDR 解码** | 复用内置的纯 Rust 解码器（jxl-rs），新增 JNI `decodeJxlToRgba`，Kotlin 侧把 RGBA 组装为 Bitmap 并压缩为 PNG 显示；覆盖整页/缩略图/网络缓存/文件描述全部 4 个入口，消除 `HDR file convert failed` 报错 |
+| 10 | **限定 TV 主流架构** | 仅构建 `arm64-v8a` 与 `armeabi-v7a` 两个 ABI |
+| 11 | **32 位编译专项修复** | 安装 `thumbv7neon-linux-androideabi` Rust target；nettle 在 32 位下加 `--disable-assembler` 规避 NEON 指令不兼容；`rxing` 锁定 0.9.0 修复 API 类型不匹配 |
+| 12 | **修复 zip 内 JXL 首次报错与翻页卡顿** | 字节路径（本地压缩包/RAM 页）此前以全分辨率解码，导致内存飙升、第 3 张起排队变慢；现统一限制长边 3000。缓存命中增加 PNG 魔数与结构校验，损坏缓存自动重建，消除首次打开的 `unimplemented` 报错 |
+| 13 | **修复 WebDAV/SMB 远程 zip 内 JXL 卡顿与闪退** | 远程压缩包页面走文件路径（`encodeBufferUhdr`），此前仍按 4096 长边全尺寸解码，单次转换内存超 200MB，双并发时在 TV 上 OOM 闪退且第 3 张起严重排队；现文件路径同样限制长边 3000，并把全页转换并发从 2 降为 1，同一时刻仅一份转换占用内存，兼顾速度与稳定 |
+| 14 | **修复遥控器方向键无法翻页** | `KeyEventHandler` 此前只映射了上下键与音量键，遥控器最常用的左右键无响应；新增 `DirectionLeft`/`DirectionRight` 到上一张/下一张的映射（保留上下键兼容） |
+| 15 | **修复 JXL 图片完全无法显示（回退 PNG）** | 第 12 条曾把 JXL 缓存改为 JPEG 编码，但其 EOI 校验在读掉 33 字节头后 `skip(len-2)` 实际最多跳 `len-33`，判断恒成立导致所有 JPEG 缓存被误判损坏 → 转换失败 `HDR file convert failed`、Coil 回退原始 JXL 报 `BitmapFactory returned a null bitmap`。先回退为纯 PNG 编码恢复显示 |
+| 16 | **修复 JPEG 缓存校验 bug 并恢复 JPEG 提速** | 定位到第 15 条的根因是校验函数而非 JPEG 编码本身：改用 `RandomAccessFile.seek(len-2)` 正确读取 JPEG 尾部 EOI（`FF D9`），彻底修复误判。不透明漫画页重新改用 JPEG q92 编码（约为无损 PNG 的 10 倍速、缓存更小），透明页仍用 PNG，缓存版本升到 4 强制旧 PNG 缓存重建，显著改善 zip/WebDAV 中 JXL 的翻页速度；长边 3000 与并发 1 保留 |
+| 17 | **修复每个压缩包首次打开 JXL 报 `unimplemented`** | `DisplaySource.ensureReady` 是 reader 在动画解码/lib-direct 均失败后的唯一兜底入口，返回给用户前必须保证是 Coil 可读格式。但它内部的 `keepReaderContainer` 提前返回会在首次（`.jpg` sibling 尚不存在、native 动画解码失败）时把原始 JXL 直接交回 Coil，ImageDecoder 解不开报 `unimplemented`；重试时因后台已生成 sibling 命中缓存才正常。现移除该提前返回，兜底路径一律把 lib 容器转换为 JPEG/PNG |
+| 18 | **速度优先：全页 JXL 转换并发 1→2** | 之前为防 TV 盒子 OOM 把全页转换串行化（并发 1），导致翻页明显变慢。现按速度优先恢复为并发 2，长边保持 3000 不进一步降采样以维持清晰度；缓存版本号保持 4 不变，避免已有缓存失效重建反而拖慢首次打开。低内存盒子可能偶发 OOM/首页封面转换失败（重试可恢复）——这是速度优先的已知取舍 |
+| 19 | **App 内可见 TV 版本号** | `versionName` 由上游的 `1.14.1-SNAPSHOT` 改为 `1.14.6-tv`（versionCode 46），「设置 → 关于 → 版本号」显示「LocalViewer Android 9 TV 版 1.14.6-tv」，便于确认 TV 版及具体版本；更新检查用的 `RAW_VERSION_NAME` 仍固定为上游基准 `1.14.1`，避免误触发下载不兼容的原版 APK |
+| 20 | **顺序预读：JXL 转换提前到 extract 之后** | 远程 zip/WebDAV 中 JPG 快、JXL 慢的根因是 Android 9 无原生 JXL 解码：JPG 走系统 `BitmapFactory` 一次解码，JXL 必须软件解码成 RGBA 再重编码 JPEG/PNG，这段耗时此前发生在翻页瞬间的 decode 阶段。现利用顺序浏览特性，在 `StreamArchivePageLoader` 把页字节落盘后（`extractToCache`）即调度后台预转换 `HdrConvertCache.warmupArchivePage`，提前把 JXL 转成 Coil 可读缓存；翻页时 decode 通过 `resolvePagePath`/`ensureCoilReady` 直接命中缓存，只剩普通 JPEG 解码。预转换与交互 decode 走同一函数、共享 `fullConvertSlots(2)` 与按输出文件加锁，天然不重复转换、总并发不超 2（不增加 OOM 风险）；非交互、按阅读窗口取消（`onNavigation` 取消窗外任务），失败或取消均安全回退到按需转换。`close`/`onForeground`/`finally` 显式取消预转换 job，避免退出时 coroutineScope 等待排队转换导致卡顿、以及切换 zip 时旧预转换抢占新 zip 转换槽。仅覆盖默认 cache-on 路径；`versionCode` 48、`versionName` 1.15.0-tv |
+| 21 | **JXL 直解成 Bitmap：去掉落盘重编码 + Coil 二次解码** | 对照纯端侧运行的 CloudDrive2 发现，JXL 慢的另一大浪费在解码之后的链路：TV 版 `EHVIEWER_HDR_CODECS=OFF`，`decodeJxlBytesToDirect`/`decodeJxlBufferToDirect` 都是返回 null 的 stub，所以 JXL 永远走不进「直解成 Bitmap」的 `LibDirectDecode` 路径，只能回退到 `HdrConvertCache.jxlBytesToCache`：把 RGBA 先在内存里做成 Bitmap，却又 `compress` 成 JPEG/PNG 落盘，再交给 Coil 用 `BitmapFactory` 二次解码显示。现新增 `LibDirectDecode.decodeJxlSdrBitmap`：用已验证的 `decodeJxlToRgba` 得到 RGBA 后直接组装 ARGB_8888 Bitmap 并返回 `LibDirectResult`，由 `Image.fromLibDirect` 直接送显，**砍掉一次 JPEG 编码 + 一次磁盘写 + 一次 Coil 解码**；在 `decodeUnlocked` 里 JXL native 直解返回空时接入，仍受 `withHeavyDecode` 门控串行约束，不增加并发/OOM 风险。带 gain map 的 JXL 有意返回 null 回退到旧转换路径，保留 HDR 重建；降采样上限沿用 3000 长边防全分辨率 OOM。`versionCode` 49、`versionName` 1.16.0-tv |
+| 22 | **启用独立版本号体系 1.0.x** | 此前 TV 定制版沿用上游 localviewer 的 1.14.x 编号，易与别人作品/原版混淆。现从 `1.0.1-tv` 起启用本定制版独立编号体系，后续顺序递增（1.0.2、1.0.3…）。用户可见的 `versionName` 改为 `1.0.1-tv`；`versionCode` 必须单调递增以保证覆盖安装，故由 49 递增到 50（内部值，用户不可见，不影响对外编号）；`RAW_VERSION_NAME` 仍固定上游基准 `1.14.1` 用于更新检查，避免误下载不兼容原版 APK。`versionCode` 50、`versionName` 1.0.1-tv |
+| 23 | **安装包体积优化：debug 构建开 R8 + 资源压缩** | 体积分析显示 138 MB 的 APK 中 DEX 占 110.5 MB（80%），根因是 debug 构建跳过了 R8 代码压缩（release 本就开启）。现给 debug buildType 开启 `isMinifyEnabled`+`isShrinkResources`（复用同一份 `proguard-rules.pro`），但**不指定 signingConfig**，仍用默认 debug 签名，保证已装版本可直接覆盖。稳妥起见补齐 JNI 反向调用的 keep：native 层 `still_exif_input.h` 通过 `GetMethodID` 反调 `EncodedExifInput.readAt(JI)[B`，此前仅靠类级 `@Keep` 不足以保证方法名不被 R8 改动，现显式 keep；`ArchiveStreamBridge.nativeRead/nativeSeek`、smbj 反射字段原本已 keep。其余 native 反调均为平台类（ByteBuffer/String/Bitmap），安全。`versionCode` 51、`versionName` 1.0.2-tv |
+
+---
+
+## 二、编译
+
+环境要求：JDK 25、Gradle 9.8、Android SDK（platform/build-tools 37、NDK 29、CMake 3.22.1）、Rust nightly（`rust-toolchain.toml` 指定版本）。
+
+仓库已内置全部离线依赖，无需联网拉取 git 依赖即可编译：
+
+```bash
+./gradlew assembleDefaultDebug
+```
+
+产物位于 `app/build/outputs/apk/default/debug/`，按 ABI 分为 `arm64-v8a` 与 `armeabi-v7a` 两个 APK。
+
+关键配置文件：
+- `app/build.gradle.kts` —— ABI、minSdk、JXL encoder 开关
+- `app/src/main/cpp/CMakeLists.txt` —— HDR 开关、离线依赖路径、nettle 配置
+- `app/src/main/rust/Cargo.toml` / `Cargo.lock` —— Rust 依赖与 feature
+- `app/src/main/rust/.cargo/config.toml` —— crates.io 镜像
+
+---
+
+## 三、已知限制
+
+- JXL 以 **标准 SDR 画质**显示，**不支持 HDR 高动态范围**效果（普通 JXL 照片不受影响）。
+- 上游支持的 **JXR / AVIF / Raw / HEVC 等其他格式暂不支持**（走 stub，无法解码）。
+- 本分支针对 Android 9 TV 场景做了精简，**未做上游全部功能的回归测试**。
+
+---
+
+## 四、下载
+
+编译好的两个 APK 在本仓库的 [Releases](../../releases) 页面：
+
+- `arm64-v8a`：64 位 TV 盒子（主流）
+- `armeabi-v7a`：32 位老款 TV 盒子
+
+两者均为 debug 构建（可直接安装，体积偏大），签名一致，可直接覆盖安装。

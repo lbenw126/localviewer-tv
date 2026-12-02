@@ -1,0 +1,153 @@
+# LocalViewer Android 9 TV 版 — 项目交接文档
+
+> 本文件用于把对话中的关键上下文固化下来，供新会话/新接手者快速恢复。
+> 详细改动流水见 [README-TV.md](README-TV.md)（22 条改动表）。本文件讲「为什么」和「怎么接着做」。
+
+---
+
+## 1. 项目背景
+
+- **来源**： forks 自 GitHub `zmz125000/localviewer`（上游原版要求较新 Android）。本仓库 `lbenw126/localviewer-tv` 是面向 **Android 9.0 / API 28 电视盒** 的定制版。
+- **目标设备**：Android 9 TV 盒（弱 CPU、小内存），用遥控器 D-pad 操作；用户也在手机上测试。
+- **两个 ABI**：`arm64-v8a`（主流 64 位）、`armeabi-v7a`（老款 32 位），各自单独打包，同为 debug 签名，可覆盖安装。
+- **用户偏好（重要）**：改完先上传光鸭；每次改动递增版本号；追求速度但担心 OOM/闪退；问题现象会发截图。
+
+---
+
+## 2. 当前交付基线
+
+| 项 | 值 |
+|---|---|
+| versionName（用户可见） | **1.0.2-tv** |
+| versionCode（内部） | **51** |
+| RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.0.2-r8-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 大小 | 见第 8.1 节（R8 压缩后显著减小） |
+| 光鸭状态 | 已上传至 `myprom/LocalViewer-TV-Android9/1.0.2/`（**发布规则已变更，见第 7 节**） |
+
+**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 50。
+
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → **1.0.1-tv(c50, 新编号起点)**。
+
+---
+
+## 3. 构建与发布命令（可直接复用）
+
+### 3.1 编译
+```bash
+cd /workspace/localviewer
+export JAVA_HOME=/root/.sdkman/candidates/java/current
+export ANDROID_HOME=/opt/android-sdk
+/tmp/lv-tools/gradle-9.8.0/bin/gradle assembleDefaultDebug --no-daemon \
+  -Dorg.gradle.java.installations.paths=/opt/jdk25 2>&1 | tee /workspace/build_xxx.log
+```
+- **坑 1**：toolchain 要求 JDK 25，Gradle 不会自动发现 `/opt/jdk25`，必须加 `-Dorg.gradle.java.installations.paths=/opt/jdk25`，否则会尝试联网下载失败。
+- **坑 2**：不要用 `gradlew`（SSL 失败）；用本地 `/tmp/lv-tools/gradle-9.8.0/bin/gradle`。
+- 输出：`app/build/outputs/apk/default/debug/app-default-{abi}-debug.apk`，复制重命名到 `/workspace`。
+
+### 3.2 验证
+```bash
+BT=/opt/android-sdk/build-tools/37.0.0/aapt2   # build-tools 28 的 aapt2 不认新格式
+$BT dump badging <apk> | grep -E "versionCode|versionName"
+unzip -l <apk> | grep -oE "lib/(arm64-v8a|armeabi-v7a)/" | sort -u
+```
+
+### 3.3 光鸭上传
+- Skill 目录：`/root/.codebuddy/skills/guangyapan-drive`，先 `node bin/guangyapan.mjs prepare`。
+- 固定参数：`--skill-version 1.0.3+28 --agent-name WorkBuddy --agent-instance-id 1d7158a4-ee93-480f-af55-d3e383419b08`，环境变量 `GUANGYAPAN_DRIVE_LOGIN_MODE=device`。
+- 目标目录 ID：`1974808330131128350`（`myprom/LocalViewer-TV-Android9`）。
+- 流程：`login-status` 确认 → `run`（scene=upload，operations 里 `local_path` + `remote_parent_id`，request_id/user_task_id 用 UUID）→ `status --batch-id` 轮询到 `batch_state=SUCCEEDED`。
+- **二维码登录**：若登录失效需重新扫码，用 `present_files` / 内联 widget / `mobile_share_image` 把码显示给用户（用户曾反馈看不到码）。
+
+### 3.4 GitHub
+- 仓库：`lbenw126/localviewer-tv`。remote URL 里嵌有 PAT（已脱敏，不写入本文档）；需要时从 `.git/config` 读取或让用户重新提供。
+
+---
+
+## 4. 关键技术架构：JXL 为什么慢（最有价值的上下文）
+
+这是理解一切改动的核心。用户反复问「为什么 zip 里 JPG 快、JXL 慢」，结论是**架构性差距**：
+
+| | JPG | JXL |
+|---|---|---|
+| Android 9 支持 | 系统原生 `BitmapFactory` 一次解码 | 完全无原生支持 |
+| 解码链路 | zip 读字节 → 系统解码 → 显示 | zip 读字节 → JNI 调 Rust 软解成 RGBA → 重编码 JPEG/PNG 落盘 → Coil 二次解码 → 显示 |
+| 谁在算 | 系统 C/Skia，可硬件 | 第三方 Rust 库纯 CPU，跑在弱盒子上 |
+
+「原版」（未降 Android 版本）快，是因为高版本系统自带 JXL 解码，链路短。降到 Android 9 后只能用户态补齐。
+
+**当前 JXL 底座**（已确认最优，不必换库）：
+- `jxl-rs` 0.8.0（libjxl 官方纯 Rust 实现，Chrome 2025-12 已合入 third_party）
+- NEON SIMD 已开（`features = ["neon", "sse42"]`）
+- rayon 多线程（最多 4 线程，>512K 像素并行）
+- 内建 `set_downsample_factor`，长边限 3000（降采样）
+- 与 CloudDrive2 / 浏览器的差距不在库，而在「重编码落盘 + 二次解码」这一步和 zip 的并行访问方式。
+
+---
+
+## 5. 历次修复与代码位置（问题 → 病因 → 改动）
+
+| 现象 | 病因 | 改动文件 / 机制 |
+|---|---|---|
+| JPG 在 Android 9 崩溃 | `SdkExtensions.getExtensionVersion()` 无版本守卫 | 加 `SDK_INT >= S` 检查 |
+| JXL 报错 / HDR file convert failed | `isUsableCachedImage` 读掉 33 字节头后 `skip(len-2)` 恒真，所有 JPEG 缓存误判损坏 | 改 `RandomAccessFile.seek(len-2)` 正确读 EOI `FF D9` |
+| 首次打开 zip 报 `unimplemented` | 兜底路径把原始 JXL 交回 Coil（不认） | `DisplaySource.ensureReadyPath` 移除 `keepReaderContainer` 提前返回，一律转换成 Coil 可读格式 |
+| 遥控器左右键不能翻页 | `KeyEventHandler` 没映射左右 | 新增 `Key.DirectionLeft/Right` → 上一张/下一张 |
+| 首页概率 bitmap 错误 | 缓存校验 / 并发时序 | 缓存魔数 + IHDR 校验，失败删除并回退 |
+| zip 中 JXL 慢（顺序浏览） | 转换发生在翻页瞬间 | **预转换**：`StreamArchivePageLoader.extractToCache` 落盘后调度 `HdrConvertCache.warmupArchivePage`，提前转好；与 decode 共享 `fullConvertSlots(2)`+`pathLocks`，天然去重、总并发≤2 |
+| zip 中 JXL 仍慢（链路浪费） | `EHVIEWER_HDR_CODECS=OFF`，`decodeJxlBytesToDirect`/`decodeJxlBufferToDirect` 是返回 null 的 stub，JXL 永远走落盘绕路 | **直解**：`LibDirectDecode.decodeJxlSdrBitmap` 用 `decodeJxlToRgba` 得 RGBA → 直接组装 ARGB_8888 Bitmap → `Image.fromLibDirect` 送显，砍掉「一次 JPEG 编码 + 一次磁盘写 + 一次 Coil 解码」；带 gain map 的 JXL 返回 null 回退旧路径保留 HDR 重建 |
+
+**并发权衡历史**：`fullConvertSlots` 在 1（稳定但慢）和 2（快但易 OOM）之间反复调，最终定 2（用户选速度优先）。`JXL_FULL_MAX_EDGE=3000`。`COLOR_PIPELINE_REVISION=4`（改它会使缓存失效）。
+
+**预转换的边界**：只覆盖默认 cache-on 路径；cache-off（禁用网络缓存，页数据仅在 RAM、走 ByteBuffer 路径）未改动。
+
+---
+
+## 6. 另一个项目：TvClockWeather（时钟天气 App）
+
+- 路径：`/workspace/TvClockWeather`，交付 `/workspace/TvClockWeather_v1.9-bigfont.apk`（versionCode 10）。
+- Android TV 9 时钟天气：大字体时间/日期、实时天气（Open-Meteo）、5 日预报、深色防烧屏、分时段亮度。
+- v1.8 新增软件遮罩调光（黑色全屏 View + alpha），应对「某些环境系统亮度无法调节」；设置里可选软件遮罩/系统亮度/窗口亮度/不调节。
+- v1.9 字体：时间 143sp（+30%）、日期 48sp（+20%），`AutoFitTextView` 不会把目标字号压回。
+- 已上传光鸭。GitHub 也发过 release。
+
+---
+
+## 7. 版本发布检查清单
+
+> **发布规则（用户 2026-12-02 明确要求，务必遵守）**：以后所有结果直接存光鸭盘 `myprom` 下**对应项目的子目录**里，并在该项目子目录下**按版本号再建一层子目录**存放每次改动。即 `myprom/<项目>/<版本号>/`。LocalViewer 项目目录为 `myprom/LocalViewer-TV-Android9`（ID `1974808330131128350`）；时钟天气为 `myprom/` 下对应项目目录。用 `create_folder`（`remote_parent_id`=父目录 ID、`name`=版本号如 `1.0.2`）建子目录，再把 APK 上传到该子目录。
+
+1. 改 `app/build.gradle.kts`：versionName 递增（1.0.x）、versionCode +1。
+2. README-TV.md 改动表追加一行。
+3. 编译双 ABI → aapt2 验证版本号/ABI → 复制到 `/workspace` 用新版本号命名。
+4. 光鸭：在项目目录下用 `create_folder` 建 `<版本号>` 子目录（若不存在），上传 APK 到该子目录，确认 `batch_state=SUCCEEDED`。
+5. `present_files` 展示两个 APK。
+
+---
+
+## 8. 未完成 / 待办（新会话接手重点）
+
+### 8.1 安装包体积优化（2026-12-02 已完成，用户选「稳妥优先」）
+- 用户反馈：「手机上测试这一版速度不错，安装包有些大能优化吗」。
+- 体积分析：APK 138 MB 中，**DEX 110.5 MB（80%）= debug 构建未开 R8**；native so 24 MB（`libehviewer.so` 约 23.5 MB）；res/assets 仅 2 MB。
+- **已执行（稳妥方案）**：保持默认 debug 签名（可覆盖安装），只给 debug buildType 开 `isMinifyEnabled=true` + `isShrinkResources=true`，不改 release/签名，不加激进 `-optimize`。
+- **已补 keep**：`EncodedExifInput.readAt(JI)[B`（native `still_exif_input.h` 反调，类级 `@Keep` 不足以保证方法名）已显式加入 `proguard-rules.pro`；`ArchiveStreamBridge.nativeRead/nativeSeek`、smbj 反射字段原本已 keep；其余 native 反调均为平台类，安全。
+- 结果体积见下方交付记录。**R8 版未在真机跑过——用户上手后需点开几张 JXL 和 zip 验证 EXIF/显示是否正常**，若有异常回退到 1.0.1（未开 R8）。
+- 若日后想进一步压：可在 R8 基础上加 `-optimize`，但 JNI/反射风险更高，非稳妥选择。
+
+### 8.2 其它可选优化方向（用户问过、未实施）
+- **渐进式解码**：jxl-rs 支持 `JxlProgressiveStatus`/`Pass1x`，可先解 1/4 低清秒出图、后台补清晰——这是浏览器「感觉快」的核心手段，风险低、见效明显。
+- **加大降采样**：`JXL_FULL_MAX_EDGE` 从 3000 降到 2000，解码像素减半，但牺牲清晰度。
+- **zip 读取并行化**：把串行 `extractMutex` 改成有界并行，但需防 OOM 回潮。
+- 结论：以上都仍是软件解码，无法达到原生 JXL 版的绝对速度，属架构差距。
+
+---
+
+## 9. 已知坑速查
+
+- 构建必须指定本地 JDK25（`-Dorg.gradle.java.installations.paths=/opt/jdk25`）。
+- 验证 APK 用 build-tools 37 的 aapt2，28 的不认新格式。
+- 光鸭上传后必须轮询到 `SUCCEEDED` 才算完成；登录失效要重新显示二维码给用户。
+- 改 `COLOR_PIPELINE_REVISION` 会使所有转换缓存失效（变慢），非必要不要动。
+- 用户明确要求：修改完成**再**上传光鸭；不要在改到一半时上传中间版本。
+- GitHub remote 含明文 PAT，交接/分享时脱敏。

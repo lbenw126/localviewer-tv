@@ -1,0 +1,154 @@
+package com.hippo.ehviewer.ui.player
+
+import android.content.Context
+import android.os.Handler
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.ChannelMixingMatrix
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import com.hippo.ehviewer.Settings
+
+/** PCM modes disable encoded passthrough so the mixer actually receives decoded samples. */
+@UnstableApi
+internal class Media3AudioRenderersFactory(
+    context: Context,
+    private val mode: Int,
+    private val hdrMode: Int,
+    private val audioBoost: Media3AudioBoostProcessor?,
+) : DefaultRenderersFactory(context) {
+    init {
+        setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
+    }
+
+    override fun buildVideoRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long,
+        out: ArrayList<Renderer>,
+    ) {
+        val videoIndex = out.size
+        super.buildVideoRenderers(
+            context,
+            extensionRendererMode,
+            mediaCodecSelector,
+            enableDecoderFallback,
+            eventHandler,
+            eventListener,
+            allowedVideoJoiningTimeMs,
+            out,
+        )
+        if (hdrMode == Settings.MEDIA3_HDR) {
+            (out[videoIndex] as? MediaCodecVideoRenderer)?.setRenderTimeLimitMs(VIDEO_RENDER_TIME_LIMIT_MS)
+            return
+        }
+        val builder = MediaCodecVideoRenderer.Builder(context)
+            .setCodecAdapterFactory(codecAdapterFactory)
+            .setMediaCodecSelector(mediaCodecSelector)
+            .setEnableDecoderFallback(enableDecoderFallback)
+            .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+            .setEventHandler(eventHandler)
+            .setEventListener(eventListener)
+            .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+        val sdrMode = Settings.media3SdrFallback(hdrMode)
+        out[videoIndex] = Media3HdrToneMappingRenderer(
+            builder,
+            videoEvents = VideoRendererEventListener.EventDispatcher(eventHandler, eventListener),
+            piecewiseShoulder = if (sdrMode == Settings.MEDIA3_SKIV_PIECEWISE || sdrMode == Settings.MEDIA3_SKIV_AUTO) {
+                Settings.imageConversionToneShoulder.value.coerceIn(0, 95)
+            } else {
+                null
+            },
+            skivAutoTone = sdrMode == Settings.MEDIA3_SKIV_AUTO,
+            wideColor = hdrMode != sdrMode,
+            mpcvr = sdrMode == Settings.MEDIA3_MPCVR,
+        ).apply { setRenderTimeLimitMs(VIDEO_RENDER_TIME_LIMIT_MS) }
+    }
+
+    override fun buildAudioSink(
+        context: Context,
+        enableFloatOutput: Boolean,
+        enableAudioTrackPlaybackParams: Boolean,
+    ): AudioSink? {
+        if (mode == Settings.MEDIA3_AUDIO_PASSTHROUGH) {
+            return super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)
+        }
+
+        // The no-context builder uses PCM-only capabilities. The context builder tracks
+        // encoded output capabilities and can bypass PCM audio processors entirely.
+        @Suppress("DEPRECATION")
+        val builder = DefaultAudioSink.Builder()
+            .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+            .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
+
+        val outputChannels = when (mode) {
+            Settings.MEDIA3_AUDIO_STEREO -> 2
+            Settings.MEDIA3_AUDIO_DEVICE -> AudioCapabilities.getCapabilities(context, AudioAttributes.DEFAULT, null, emptyList())
+                .maxChannelCount.coerceIn(2, 8)
+            else -> 0
+        }
+        val processors = mutableListOf<AudioProcessor>()
+        if (outputChannels > 0) {
+            val mixer = Media3ChannelMixingAudioProcessor()
+            for (inputChannels in 1..16) {
+                val matrix = when {
+                    inputChannels <= outputChannels -> ChannelMixingMatrix.createForConstantGain(inputChannels, inputChannels)
+                    inputChannels in 3..5 && outputChannels == 2 ->
+                        ChannelMixingMatrix.createForConstantPower(inputChannels, 2)
+                    inputChannels == 6 && outputChannels == 2 -> surroundToStereo(6)
+                    inputChannels == 8 && outputChannels == 2 -> surroundToStereo(8)
+                    else -> fallbackMatrix(inputChannels, outputChannels)
+                }
+                mixer.putChannelMixingMatrix(matrix)
+            }
+            processors += mixer
+        }
+        if (audioBoost != null) processors += audioBoost
+        return builder.setAudioProcessors(processors.toTypedArray()).build()
+    }
+
+    private fun surroundToStereo(channels: Int): ChannelMixingMatrix {
+        val coefficients = FloatArray(channels * 2)
+        fun channel(index: Int, left: Float, right: Float) {
+            coefficients[index * 2] = left
+            coefficients[index * 2 + 1] = right
+        }
+        // Android/FFmpeg PCM order: front L/R, center, LFE, rear L/R, side L/R.
+        channel(0, 0.5f, 0f)
+        channel(1, 0f, 0.5f)
+        channel(2, 0.35f, 0.35f)
+        channel(3, 0.15f, 0.15f)
+        channel(4, if (channels == 6) 0.35f else 0.25f, 0f)
+        channel(5, 0f, if (channels == 6) 0.35f else 0.25f)
+        if (channels == 8) {
+            channel(6, 0.25f, 0f)
+            channel(7, 0f, 0.25f)
+        }
+        return ChannelMixingMatrix(channels, 2, coefficients)
+    }
+
+    private fun fallbackMatrix(inputChannels: Int, outputChannels: Int): ChannelMixingMatrix {
+        val coefficients = FloatArray(inputChannels * outputChannels)
+        val gain = outputChannels.toFloat() / inputChannels
+        for (input in 0 until inputChannels) {
+            coefficients[input * outputChannels + (input % outputChannels)] = gain
+        }
+        return ChannelMixingMatrix(inputChannels, outputChannels, coefficients)
+    }
+
+    private companion object {
+        // Yield to pending stop and release messages between decoder render calls.
+        const val VIDEO_RENDER_TIME_LIMIT_MS = 10L
+    }
+}

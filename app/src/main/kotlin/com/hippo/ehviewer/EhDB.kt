@@ -1,0 +1,445 @@
+/*
+ * Copyright 2016 Hippo Seven
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.hippo.ehviewer
+
+import androidx.room.execSQL
+import androidx.room.useWriterConnection
+import arrow.fx.coroutines.resource
+import arrow.fx.coroutines.resourceScope
+import com.ehviewer.core.data.model.asEntity
+import com.ehviewer.core.database.EhDatabase
+import com.ehviewer.core.database.Schema17to18
+import com.ehviewer.core.database.getDatabasePath
+import com.ehviewer.core.database.model.DownloadArtist
+import com.ehviewer.core.database.model.DownloadDirname
+import com.ehviewer.core.database.model.DownloadInfo
+import com.ehviewer.core.database.model.DownloadLabel
+import com.ehviewer.core.database.model.Filter
+import com.ehviewer.core.database.model.GalleryEntity
+import com.ehviewer.core.database.model.HistoryInfo
+import com.ehviewer.core.database.model.LocalFavoriteInfo
+import com.ehviewer.core.database.model.PageProgress
+import com.ehviewer.core.database.model.ProgressInfo
+import com.ehviewer.core.database.model.QuickSearch
+import com.ehviewer.core.database.roomDb
+import com.ehviewer.core.files.delete
+import com.ehviewer.core.files.sendTo
+import com.ehviewer.core.model.GalleryInfo
+import com.ehviewer.core.util.logcat
+import com.hippo.ehviewer.library.HistoryHidePersist
+import com.hippo.ehviewer.library.LocalHistory
+import com.hippo.ehviewer.library.RemovableHistory
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import okio.Path
+
+object EhDB {
+    private const val DB_NAME = "eh.db"
+    private val db = roomDb<EhDatabase>(DB_NAME) {
+        addMigrations(Schema17to18())
+    }
+
+    suspend fun putGalleryInfo(galleryInfo: GalleryEntity) {
+        db.galleryDao().upsert(galleryInfo)
+    }
+
+    private suspend fun deleteGalleryInfo(galleryInfo: GalleryEntity) {
+        runCatching { db.galleryDao().delete(galleryInfo) }
+    }
+
+    suspend fun updateGalleryInfo(galleryInfoList: List<GalleryEntity>) {
+        db.galleryDao().update(galleryInfoList)
+    }
+
+    fun getReadProgressFlow(gid: Long) = db.progressDao().getPageFlow(gid)
+    suspend fun getReadProgress(gid: Long) = db.progressDao().getPage(gid)
+
+    suspend fun getVideoProgress(gid: Long) = db.progressDao().get(gid)
+
+    suspend fun putVideoProgress(progress: ProgressInfo) = db.progressDao().upsert(progress)
+
+    /**
+     * Progress rows have a FK to GALLERIES. Upsert is a no-op (logged) if the gallery
+     * entity is missing — can happen when local/SMB galleries were never written to history.
+     */
+    suspend fun putReadProgress(gid: Long, page: Int) {
+        runCatching {
+            db.progressDao().upsertPage(PageProgress(gid, page))
+        }.onFailure {
+            // FK missing gallery — try once after ensuring a stub is not always possible here
+            // without full GalleryInfo; swallow to avoid crashing reader teardown.
+            logcat(it)
+        }
+    }
+
+    /**
+     * Upsert progress. Inserts a GALLERIES stub only when missing so reader teardown
+     * does **not** overwrite History identity ([token] / [uploader] / [thumbKey]) with the
+     * ephemeral reader [BaseGalleryInfo] (`token=local`, empty path).
+     */
+    suspend fun putReadProgress(galleryInfo: GalleryInfo, page: Int) {
+        if (db.galleryDao().load(galleryInfo.gid) == null) {
+            putGalleryInfo(galleryInfo.asEntity())
+        }
+        db.progressDao().upsertPage(PageProgress(galleryInfo.gid, page))
+    }
+    suspend fun clearProgressInfo() = db.progressDao().deleteAll()
+
+    suspend fun getAllDownloadInfo() = db.downloadsDao().joinList().onEach {
+        if (it.state == DownloadInfo.STATE_WAIT || it.state == DownloadInfo.STATE_DOWNLOAD) {
+            it.state = DownloadInfo.STATE_NONE
+        }
+    }
+
+    suspend fun updateDownloadInfo(downloadInfo: Collection<DownloadInfo>) {
+        val dao = db.downloadsDao()
+        dao.update(downloadInfo.map(DownloadInfo::downloadInfo))
+    }
+
+    suspend fun putDownloadInfo(downloadInfo: DownloadInfo) {
+        putGalleryInfo(downloadInfo.galleryInfo)
+        db.downloadsDao().upsert(downloadInfo.downloadInfo)
+    }
+
+    suspend fun removeDownloadInfo(downloadInfo: DownloadInfo) {
+        val dao = db.downloadsDao()
+        dao.delete(downloadInfo.downloadInfo)
+        deleteGalleryInfo(downloadInfo.galleryInfo)
+    }
+
+    suspend fun randomLocalFav() = db.localFavoritesDao().random()
+
+    suspend fun removeDownloadInfo(downloadInfo: List<DownloadInfo>) {
+        val dao = db.downloadsDao()
+        downloadInfo.forEach {
+            dao.delete(it.downloadInfo)
+            deleteGalleryInfo(it.galleryInfo)
+        }
+    }
+
+    suspend fun getDownloadDirname(gid: Long): String? {
+        val dao = db.downloadDirnameDao()
+        val raw = dao.load(gid)
+        return raw?.dirname
+    }
+
+    suspend fun putDownloadDirname(gid: Long, dirname: String) {
+        val dao = db.downloadDirnameDao()
+        dao.upsert(DownloadDirname(gid, dirname))
+    }
+
+    suspend fun removeDownloadDirname(gid: Long) {
+        val dao = db.downloadDirnameDao()
+        dao.deleteByKey(gid)
+    }
+
+    private suspend fun importDownloadDirname(downloadDirnameList: List<DownloadDirname>) {
+        val dao = db.downloadDirnameDao()
+        dao.insertOrIgnore(downloadDirnameList)
+    }
+
+    val downloadsCountByLabel
+        get() = db.downloadsDao().countByLabel()
+
+    val downloadsCountByArtist
+        get() = db.downloadsDao().countByArtist()
+
+    suspend fun getAllDownloadLabelList() = db.downloadLabelDao().list()
+
+    suspend fun addDownloadLabel(raw: DownloadLabel): DownloadLabel {
+        // Reset id
+        raw.id = null
+        val dao = db.downloadLabelDao()
+        raw.id = dao.insert(raw)
+        return raw
+    }
+
+    suspend fun updateDownloadLabel(raw: DownloadLabel) {
+        val dao = db.downloadLabelDao()
+        dao.update(raw)
+    }
+
+    suspend fun updateDownloadLabel(downloadLabels: List<DownloadLabel>) {
+        val dao = db.downloadLabelDao()
+        dao.update(downloadLabels)
+    }
+
+    suspend fun removeDownloadLabel(raw: DownloadLabel) {
+        val dao = db.downloadLabelDao()
+        dao.delete(raw)
+        dao.fill(raw.position)
+    }
+
+    suspend fun searchDownloadLabel(keyword: String, limit: Int) = db.downloadLabelDao().search("%$keyword%", limit)
+
+    suspend fun putDownloadArtist(gid: Long, artists: List<DownloadArtist>) {
+        if (artists.isNotEmpty()) {
+            val dao = db.downloadArtistDao()
+            dao.deleteByGid(gid)
+            dao.insertOrIgnore(artists)
+        }
+    }
+
+    suspend fun removeLocalFavorites(galleryInfo: GalleryInfo) {
+        db.localFavoritesDao().deleteByKey(galleryInfo.gid)
+        deleteGalleryInfo(galleryInfo.asEntity())
+    }
+
+    suspend fun removeLocalFavorites(galleryInfoList: Collection<GalleryInfo>) {
+        galleryInfoList.forEach {
+            removeLocalFavorites(it)
+        }
+    }
+
+    suspend fun containLocalFavorites(gid: Long): Boolean {
+        val dao = db.localFavoritesDao()
+        return dao.contains(gid)
+    }
+
+    suspend fun putLocalFavorites(galleryInfo: GalleryInfo) {
+        putGalleryInfo(galleryInfo.asEntity())
+        db.localFavoritesDao().upsert(LocalFavoriteInfo(galleryInfo.gid))
+    }
+
+    suspend fun putLocalFavorites(galleryInfoList: Collection<GalleryInfo>) {
+        galleryInfoList.forEach {
+            putLocalFavorites(it)
+        }
+    }
+
+    private suspend fun importLocalFavorites(localFavorites: List<LocalFavoriteInfo>) {
+        db.localFavoritesDao().insertOrIgnore(localFavorites)
+    }
+
+    suspend fun getAllQuickSearch() = db.quickSearchDao().list()
+
+    suspend fun insertQuickSearch(quickSearch: QuickSearch) {
+        val dao = db.quickSearchDao()
+        quickSearch.id = dao.insert(quickSearch)
+    }
+
+    private suspend fun importQuickSearch(quickSearchList: List<QuickSearch>) {
+        val dao = db.quickSearchDao()
+        dao.insert(quickSearchList)
+    }
+
+    suspend fun deleteQuickSearch(quickSearch: QuickSearch) {
+        val dao = db.quickSearchDao()
+        dao.delete(quickSearch)
+        dao.fill(quickSearch.position)
+    }
+
+    suspend fun updateQuickSearch(quickSearchList: List<QuickSearch>) {
+        val dao = db.quickSearchDao()
+        dao.update(quickSearchList)
+    }
+
+    val historyLazyList
+        get() = db.historyDao().joinListLazy()
+
+    val historyListFlow
+        get() = db.historyDao().joinListFlow()
+
+    /** Raw HISTORY rows (gid + time) for sorting other lists by recency. */
+    val historyTimeListFlow
+        get() = db.historyDao().listFlow()
+
+    /** GIDs of HISTORY rows flagged as hidden items. */
+    val hiddenHistoryGidsFlow: Flow<Set<Long>>
+        get() = db.historyDao().hiddenGidsFlow().map { it.toHashSet() }
+
+    fun searchHistory(keyword: String) = db.historyDao().joinListLazy("*$keyword*")
+
+    val localFavLazyList
+        get() = db.localFavoritesDao().joinListLazy()
+
+    val localFavCount: Flow<Int>
+        get() = db.localFavoritesDao().count()
+
+    fun searchLocalFav(keyword: String) = db.localFavoritesDao().joinListLazy("*$keyword*")
+
+    /**
+     * Record / re-open history for [GalleryInfo.gid]:
+     * 1. Update GALLERIES metadata (preserve thumb/pages/title if new values are empty).
+     * 2. Fast match HISTORY by primary key GID → bump TIME; insert only if missing.
+     * Re-opening the same gallery never creates a second history row.
+     */
+    suspend fun putHistoryInfo(galleryInfo: GalleryInfo) {
+        // Master, file-type and removable-storage privacy gates also control recency updates.
+        if (!LocalHistory.isHistoryWriteAllowed(galleryInfo)) return
+        if (RemovableHistory.blocksWrite(galleryInfo)) return
+        if (HistoryHidePersist.blocksWrite(galleryInfo)) return
+        val hiddenItem = com.hippo.ehviewer.library.BrowseManualHidePersist.isHistoryItemHiddenOnWrite(galleryInfo)
+        if (hiddenItem && Settings.hiddenFileHistoryMode.value == Settings.HIDDEN_FILE_HISTORY_OFF) return
+        val entity = galleryInfo.asEntity()
+        // Keep sparse re-records from wiping cover / page count.
+        db.galleryDao().load(entity.gid)?.let { prev ->
+            if (entity.thumbKey.isNullOrBlank()) entity.thumbKey = prev.thumbKey
+            if (entity.pages <= 0 && prev.pages > 0) entity.pages = prev.pages
+            if (entity.title.isNullOrBlank()) entity.title = prev.title
+        }
+        putGalleryInfo(entity)
+        val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        val dao = db.historyDao()
+        // Fast path: PK update. Insert only when no HISTORY row exists for this gid.
+        if (dao.bumpTime(entity.gid, now, hiddenItem) == 0) {
+            dao.insertOrIgnore(HistoryInfo(entity.gid, now, hiddenItem))
+            // Concurrent insert won the race — still force TIME/HIDDEN to latest.
+            dao.bumpTime(entity.gid, now, hiddenItem)
+        }
+        // Content opens (gallery/file/archive) also promote the parent browse-dir pin.
+        // Browse-dir tokens no-op inside [LocalHistory.bumpParentBrowseDirectory].
+        LocalHistory.bumpParentBrowseDirectory(galleryInfo)
+    }
+
+    /** Existing GALLERIES row, if any (used to preserve thumbKey on re-record). */
+    suspend fun loadGalleryInfo(gid: Long): GalleryEntity? = db.galleryDao().load(gid)
+
+    suspend fun updateFavoriteSlot(gid: Long, slot: Int) {
+        val dao = db.galleryDao()
+        dao.load(gid)?.let {
+            it.favoriteSlot = slot
+            dao.update(it)
+        }
+    }
+
+    private suspend fun importHistoryInfo(historyInfoList: List<HistoryInfo>) {
+        val dao = db.historyDao()
+        dao.insertOrIgnore(historyInfoList)
+    }
+
+    suspend fun deleteHistoryInfo(galleryInfo: GalleryEntity) {
+        val dao = db.historyDao()
+        dao.deleteByKey(galleryInfo.gid)
+        deleteGalleryInfo(galleryInfo)
+    }
+
+    suspend fun clearHistoryInfo() {
+        val dao = db.historyDao()
+        val historyList = dao.list()
+        dao.deleteAll()
+        historyList.forEach { runCatching { db.galleryDao().deleteByKey(it.gid) } }
+    }
+
+    /**
+     * Delete all history rows flagged as hidden items (`HISTORY.HIDDEN = 1`) as well as
+     * rows currently covered by manual-hide marks (called when switching hidden-file history to Show).
+     */
+    suspend fun clearHiddenHistoryInfo() {
+        val deleted = HashSet<Long>()
+        db.historyDao().listHidden().forEach {
+            if (deleted.add(it.gid)) deleteHistoryInfo(it)
+        }
+        val manualHidden = Settings.browseManualHiddenItems.value
+        if (manualHidden.isNotEmpty()) {
+            val remaining = historyListFlow.first().filterNot { it.gid in deleted }
+            HistoryHidePersist.rowsHiddenByManualMarks(remaining, manualHidden).forEach {
+                if (deleted.add(it.gid)) deleteHistoryInfo(it)
+            }
+        }
+    }
+
+    /**
+     * Delete history rows covered by the hide-from-history folder marks, then clear those marks.
+     * Rows the marks do not cover stay.
+     */
+    suspend fun clearHistoryHiddenByFolderMarks() {
+        val stored = Settings.historyHideFolders.value
+        if (stored.isNotEmpty()) {
+            HistoryHidePersist.rowsHiddenOnScreen(historyListFlow.first(), stored)
+                .forEach { deleteHistoryInfo(it) }
+        }
+        HistoryHidePersist.clearAll()
+    }
+
+    suspend fun getAllFilter() = db.filterDao().list()
+
+    suspend fun addFilter(filter: Filter): Boolean {
+        val existFilter = runCatching { db.filterDao().load(filter.text, filter.mode.field) }.getOrNull()
+        return if (existFilter == null) {
+            filter.id = null
+            filter.id = db.filterDao().insert(filter)
+            true
+        } else {
+            false
+        }
+    }
+
+    suspend fun deleteFilter(filter: Filter) {
+        db.filterDao().delete(filter)
+    }
+
+    suspend fun updateFilter(filter: Filter) {
+        db.filterDao().update(filter)
+    }
+
+    suspend fun exportDB(file: Path) {
+        db.useWriterConnection { conn ->
+            conn.execSQL("PRAGMA wal_checkpoint(FULL)")
+            conn.execSQL("VACUUM")
+        }
+        val dbFile = getDatabasePath(DB_NAME)
+        dbFile sendTo file
+    }
+
+    suspend fun importDB(file: Path) = resourceScope {
+        val tempDBName = "tmp.db"
+        val dbFile = getDatabasePath(tempDBName)
+        file sendTo dbFile
+        val oldDB = resource {
+            roomDb<EhDatabase>(tempDBName) {
+                addMigrations(Schema17to18())
+            }
+        } release { db ->
+            db.close()
+            dbFile.delete()
+        }
+
+        db.galleryDao().insertOrIgnore(oldDB.galleryDao().list())
+        db.progressDao().insertOrIgnore(oldDB.progressDao().list())
+
+        val downloadLabelList = oldDB.downloadLabelDao().list()
+
+        oldDB.downloadDirnameDao().list().let {
+            importDownloadDirname(it)
+        }
+
+        val downloadInfoList = oldDB.downloadsDao().joinList().asReversed()
+
+        val historyInfoList = oldDB.historyDao().list()
+        importHistoryInfo(historyInfoList)
+
+        val quickSearchList = oldDB.quickSearchDao().list()
+        val currentQuickSearchList = db.quickSearchDao().list()
+        val offset = currentQuickSearchList.size
+        val importList = quickSearchList.filter { newQS ->
+            currentQuickSearchList.none { it.name == newQS.name }
+        }.onEachIndexed { index, q ->
+            q.id = null
+            q.position = index + offset
+        }
+        importQuickSearch(importList)
+
+        oldDB.localFavoritesDao().list().let {
+            importLocalFavorites(it)
+        }
+
+        oldDB.filterDao().list().forEach {
+            addFilter(it)
+        }
+    }
+}

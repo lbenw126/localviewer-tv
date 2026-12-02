@@ -1,0 +1,119 @@
+package com.hippo.ehviewer.ui.player
+
+import android.net.Uri
+import com.hippo.ehviewer.library.ZipPaths
+import com.hippo.ehviewer.library.mimeTypeForFileName
+import com.hippo.ehviewer.library.naturalCompare
+import com.hippo.ehviewer.library.stableGalleryId
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/** Lightweight playlist entry. Stream tokens are created when the item is selected. */
+sealed interface InternalVideoSource {
+    val displayName: String
+    val mimeType: String get() = mimeTypeForFileName(displayName)
+    val identity: String
+
+    data class Local(val path: String) : InternalVideoSource {
+        override val displayName: String
+            get() = ZipPaths.memberLeafName(path)
+                ?: path.substringAfterLast('/').substringAfterLast('\\')
+        override val identity: String get() = "local:$path"
+    }
+
+    data class Smb(val sourceId: Long, val remotePath: String) : InternalVideoSource {
+        override val displayName: String
+            get() = remotePath.substringAfterLast('/').substringAfterLast('\\')
+        override val identity: String get() = "smb:$sourceId:$remotePath"
+    }
+
+    data class WebDav(val sourceId: Long, val remotePath: String) : InternalVideoSource {
+        override val displayName: String
+            get() = remotePath.substringAfterLast('/').substringAfterLast('\\')
+        override val identity: String get() = "dav:$sourceId:$remotePath"
+    }
+}
+
+internal fun InternalVideoSource.audioBoostFolder(): String = when (this) {
+    is InternalVideoSource.Local -> ZipPaths.parse(path)?.let { (archive, member) ->
+        "zip:$archive!${member.substringBeforeLast('/', "")}"
+    } ?: "local:${path.substringBeforeLast('/', "")}"
+    is InternalVideoSource.Smb -> "smb:$sourceId:${remotePath.replace('\\', '/').trim('/').substringBeforeLast('/', "")}"
+    is InternalVideoSource.WebDav -> "dav:$sourceId:${remotePath.trim('/').substringBeforeLast('/', "")}"
+}
+
+/**
+ * Same gallery id [com.hippo.ehviewer.library.LocalHistory] writes for this file,
+ * so playback position shares the reader progress row.
+ */
+fun InternalVideoSource.progressGid(): Long = when (this) {
+    is InternalVideoSource.Local -> stableGalleryId(0L, "local-file:$path")
+    is InternalVideoSource.Smb -> stableGalleryId(sourceId, "smbf:${progressRelative(remotePath)}")
+    is InternalVideoSource.WebDav -> stableGalleryId(sourceId, "davf:${progressRelative(remotePath)}")
+}
+
+/** Match LocalHistory path keys: trim slashes, drop a lone ".". */
+private fun progressRelative(path: String): String = path.trim('/').let { if (it == "." || it.isEmpty()) "" else it }
+
+data class PreparedInternalVideo(
+    val token: String,
+    val uri: Uri,
+    val displayName: String,
+    val mimeType: String,
+    val network: Boolean,
+    val subtitleTokens: List<String> = emptyList(),
+)
+
+object InternalVideoPlaylistRegistry {
+    data class Session(
+        val id: String,
+        val items: List<InternalVideoSource>,
+        val discoverSiblings: Boolean = false,
+    )
+
+    data class Created(
+        val session: Session,
+        val initialIndex: Int,
+    )
+
+    private val sessions = ConcurrentHashMap<String, Session>()
+
+    fun create(
+        current: InternalVideoSource,
+        candidates: List<InternalVideoSource>,
+    ): Created {
+        val items = buildList {
+            val seen = HashSet<String>()
+            for (item in candidates) {
+                if (seen.add(item.identity)) add(item)
+            }
+            if (seen.add(current.identity)) add(current)
+        }
+        val id = UUID.randomUUID().toString()
+        val session = Session(id = id, items = items, discoverSiblings = candidates.isEmpty())
+        sessions[id] = session
+        return Created(
+            session = session,
+            initialIndex = items.indexOfFirst { it.identity == current.identity }.coerceAtLeast(0),
+        )
+    }
+
+    fun get(id: String?): Session? = id?.let(sessions::get)
+
+    fun completeDiscovery(
+        session: Session,
+        current: InternalVideoSource,
+        siblings: List<InternalVideoSource>,
+    ): Created? {
+        val items = (listOf(current) + siblings)
+            .distinctBy { it.identity }
+            .sortedWith { a, b -> naturalCompare(a.displayName, b.displayName) }
+        val updated = session.copy(items = items, discoverSiblings = false)
+        if (!sessions.replace(session.id, session, updated)) return null
+        return Created(updated, items.indexOf(current))
+    }
+
+    fun remove(id: String?) {
+        if (id != null) sessions.remove(id)
+    }
+}

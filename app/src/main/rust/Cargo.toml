@@ -1,0 +1,44 @@
+[package]
+name = "ehviewer_rust"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+jvm = ["dep:jni", "dep:jni_fn"]
+android = ["dep:ndk", "jvm", "ndk/bitmap"]
+android-26 = ["android", "ndk/api-level-26"]
+jxl-decoder = ["dep:jxl", "dep:rayon", "dep:brotli-decompressor"]
+
+[dependencies]
+regex-lite = "0.1"
+jni = { version = "0.21", optional = true }
+jni_fn = { version = "0.1", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+quick-xml = { default-features = false, version = "0.40" }
+tl = { path = "vendor/tl-051705e41fcc140bcb6affcca687589333976296", features = ["simd"] }
+log = "0.4"
+android_logger = { default-features = false, version = "0.15" }
+serde_cbor = "0.11"
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+anyhow = "1.0"
+image = { default-features = false, version = "0.25" }
+jxl = { path = "vendor/jxl-rs-f370be423933628eb7f783f1b61d4c765eca5f79/jxl", default-features = false, features = ["neon", "sse42"], optional = true }
+rayon = { version = "1.12", optional = true }
+brotli-decompressor = { version = "6.0.1", optional = true }
+rxing = { version = "0.9", default-features = false, features = ["decoders", "qrcode", "no_character_set_support"] }
+ndk = { version = "0.9", optional = true }
+libwebp-sys2 = { path = "vendor/libwebp-sys2-rs-138c7114eb7cc9c3d0a6c5d074d1dda30550b765", features = ["1_5", "demux", "extern-types"] }
+
+[dev-dependencies]
+reqwest = "0.13"
+tokio = { version = "1", features = ["macros"] }
+
+[profile.release]
+panic = "abort"
+strip = true
+lto = true
+codegen-units = 1
