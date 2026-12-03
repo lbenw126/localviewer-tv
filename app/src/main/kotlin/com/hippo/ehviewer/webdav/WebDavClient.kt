@@ -940,6 +940,92 @@ object WebDavClient {
     }
 
     /**
+     * Download one explicit byte range of a remote file into a local mirror file at the
+     * matching offset. Used by [WebDavMirrorCache] to fetch the ZIP tail/central-directory
+     * first and to parallelise the remaining ranges, so the first page and directory reads
+     * hit the local disk early.
+     *
+     * A non-206 response (server ignoring Range) is a permanent capability failure: the
+     * caller catches RemoteRangeNotSupportedException and falls back to sequential mirroring.
+     *
+     * @param startOffset inclusive; @param endOffset inclusive; @param onWritten absolute byte
+     *   offset written so far (monotonic), so the mirror can expose partial-range hits.
+     */
+    suspend fun downloadMirroredRange(
+        source: WebDavSourceEntity,
+        password: String,
+        relativeFilePath: String,
+        file: java.io.File,
+        startOffset: Long,
+        endOffset: Long,
+        onWritten: (Long) -> Unit = {},
+    ): Int = withIOContext {
+        require(startOffset >= 0L && endOffset >= startOffset)
+        val downloadContext = coroutineContext
+        downloadGate().withPermit {
+            withTransportRetry {
+                val url = absoluteUrl(source, relativeFilePath)
+                val auth = basicAuthHeader(source.username, password)
+                http().prepareGet(url) {
+                    timeout {
+                        connectTimeoutMillis = DL_CONNECT_MS
+                        requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                        socketTimeoutMillis = DL_SOCKET_MS
+                    }
+                    attributes.put(connectionSource, WebDavGateway.sourceConfigKey(source))
+                    auth?.let { header(HttpHeaders.Authorization, it) }
+                    header(HttpHeaders.Range, "bytes=$startOffset-$endOffset")
+                }.execute { response ->
+                    val code = response.status.value
+                    when (code) {
+                        206 -> {
+                            val cr = response.headers[HttpHeaders.ContentRange]
+                                ?: response.headers["Content-Range"]
+                            val rangeStart = parseContentRangeStart(cr)
+                            if (rangeStart != startOffset) {
+                                throw RemoteRangeNotSupportedException(
+                                    remotePath = relativeFilePath,
+                                    requestedOffset = startOffset,
+                                    message = "WebDAV mirror invalid 206 Content-Range for " +
+                                        "$relativeFilePath offset=$startOffset range=$cr",
+                                )
+                            }
+                        }
+                        // Offset 0: a full-entity 200 is acceptable; a nonzero Range must 206.
+                        200 -> if (startOffset != 0L) {
+                            throw RemoteRangeNotSupportedException(
+                                remotePath = relativeFilePath,
+                                requestedOffset = startOffset,
+                            )
+                        }
+                        else -> error("WebDAV mirror range GET $code for $relativeFilePath")
+                    }
+                    // A 200 at offset 0 returns the whole entity; never write past the
+                    // requested slice or we'd clobber the other parallel ranges.
+                    val want = (endOffset - startOffset + 1L).toInt()
+                    var written = 0
+                    java.io.RandomAccessFile(file, "rw").use { raf ->
+                        raf.seek(startOffset)
+                        response.bodyAsChannel().toInputStream().use { input ->
+                            val buffer = ByteArray(256 * 1024)
+                            while (written < want) {
+                                downloadContext.ensureActive()
+                                val room = minOf(buffer.size, want - written)
+                                val n = input.read(buffer, 0, room)
+                                if (n <= 0) break
+                                raf.write(buffer, 0, n)
+                                written += n
+                                onWritten(startOffset + written.toLong())
+                            }
+                        }
+                    }
+                    written
+                }
+            }
+        }
+    }
+
+    /**
      * Stream a bounded file prefix through the normal browse/reader client and
      * [downloadGate]. Closing the response after [maxBytes] stops the remaining body.
      * This never touches the sticky external-player client or loopback HTTP.

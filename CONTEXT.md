@@ -18,16 +18,24 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.0.8-tv** |
-| versionCode（内部） | **57** |
+| versionName（用户可见） | **1.0.9-tv** |
+| versionCode（内部） | **58** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
-| 最新 APK | `/workspace/LocalViewer-TV-v1.0.8-jpegwarm-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.0.9-tailparallel-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
 | 大小 | arm64 约 58 MB / armeabi 约 49 MB（R8 压缩） |
-| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（有闪退 bug，勿用）；1.0.6 在 `.../1.0.6/`；1.0.7 在 `.../1.0.7/`；1.0.8 在 `.../1.0.8/`（两个 ABI 已上传，2026-12-02 21:49） |
+| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（有闪退 bug，勿用）；1.0.6 在 `.../1.0.6/`；1.0.7 在 `.../1.0.7/`；1.0.8 在 `.../1.0.8/`；1.0.9 在 `.../1.0.9/`（两个 ABI 已上传，2026-12-03 11:58） |
 
-**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 57。
+**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 58。
 
-历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → 1.0.5-tv(c54, 修颜色偏蓝 + 分辨率上限 1920 + 预取 5 + 落盘缓存【**闪退，废弃**】) → 1.0.6-tv(c55, 修 1.0.5 打开图片闪退：setPixels 替代 asIntBuffer 直灌 + 预取回退 4) → 1.0.7-tv(c56, 修复落盘缓存从未生效：JXL 页改走磁盘 + 后台预解码落盘 + 预取谨慎加到 5) → **1.0.8-tv(c57, 落盘缓存改 JPEG 体积降 25 倍 + 打开漫画一次性批量预热前 16 页 + 并发解码默认 1)**。
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → 1.0.5-tv(c54, 修颜色偏蓝 + 分辨率上限 1920 + 预取 5 + 落盘缓存【**闪退，废弃**】) → 1.0.6-tv(c55, 修 1.0.5 打开图片闪退：setPixels 替代 asIntBuffer 直灌 + 预取回退 4) → 1.0.7-tv(c56, 修复落盘缓存从未生效：JXL 页改走磁盘 + 后台预解码落盘 + 预取谨慎加到 5) → 1.0.8-tv(c57, 落盘缓存改 JPEG 体积降 25 倍 + 打开漫画一次性批量预热前 16 页 + 并发解码默认 1) → **1.0.9-tv(c58, WebDAV 镜像改尾部优先 + 分段并行下载：ZIP 目录/首页先落盘，大包填满更快)**。
+
+### 2.0e 1.0.9 大包镜像提速（用户 2026-12-03 反馈「超过 500MB 较慢」，选做尾部优先 + 分段并行；无大小硬限制）
+- **澄清**：当前版本对压缩包大小**没有阅读硬限制**（打开仅判断 size>0）。代码里 100/128MB 只是"下载/另存"确认阈值，64MB 是单页解压上限/ZIP 目录上限，8MB 是镜像下限，2GB 是镜像总配额（LRU，可调 256–8192MB）——都不是阅读限制。
+- **大包慢的根因**：WebDAV 镜像是**从头单条顺序 GET**（`downloadMirrored`），而 ZIP 的 EOCD/中央目录在**文件尾部**。镜像水位线未覆盖尾部前，首页列目录/读页要走网络 Range GET；500MB 填满耗时久，期间大量回退网络。加上 2GB 配额存不下几本大书、易 LRU 淘汰重下整包。
+- **改造 `WebDavMirrorCache.MirrorEntry`**：把单一 `mirroredUpTo` 水位线升级为**已下载区间集合**（`CopyOnWriteArrayList<Pair<start,end>>` + `rangeLock` 合并相邻区间）。`readAt` 只从命中区间读本地，未命中回退网络 Range（安全降级，非阻塞）。
+- **尾部优先 + 分段并行**：新增 `WebDavClient.downloadMirroredRange(start,end)`（校验 206/Content-Range，offset=0 允许 200，按 want 限长避免覆盖其它段）。`downloadSegmented()` 用 `coroutineScope { async }` 并行下载：**tail 段**（含 EOCD+CD，最高优先级）→ **head 段**（首页）→ **middle 按 `webDavDownloadSlots`(2–8) 切片**；`downloadGate()` 信号量限制并发。区间边下边 `markRange`，尾段完成即让目录读取命中本地 → 首页打开更快。
+- **Range 不支持降级**：server 拒绝 Range（200 at offset>0）抛 `RemoteRangeNotSupportedException` → `start()` catch 后 `ranges.clear()` 并回退单条顺序 `downloadMirrored`（保留旧行为）。
+- **不增加 TV 内存**：每段仅一个 256KiB buffer（并发 ≤8，峰值约 2MB buffer，瞬时、用完即弃），无内存块 LRU；磁盘占用不变（同一镜像文件，2GB LRU）。断点续传放弃（分段写入无法知道哪些区间有效；size+mtime 变则换新 key，旧文件按配额淘汰）。
 
 ### 2.0d 1.0.8 连续翻页再提速（用户 2026-12-02 选「批量预热 + JPEG 落盘」，画质分辨率不动）
 - **落盘缓存 v2 改 JPEG**：1.0.7 缓存的是裸 BGRA 字节（1920 长边约 10 MiB/页），读盘慢、命中还要 10 MiB byte[] + 10 MiB int[] 两份内存峰值。`JxlDecodeDiskCache` 升 `VERSION=2`、换独立目录 `jxl_decode_cache_v2`（旧 v1 裸字节缓存不混用，交 OS 清理）：解码后 Bitmap `compress(JPEG, 95)` 落盘（约 0.4 MiB/页，体积降约 25 倍、同样 1.5 GiB 配额可缓存约 25 倍页数、读盘大降）；命中走 `BitmapFactory.decodeByteArray` 直接得位图，**省掉 int[] 分配**、跳过 JXL 软解。现场解码路径复用刚构造的 bitmap 落盘（`saveBitmapAsync`），后台不再重复 BGRA→int[]。q95 保证画质，分辨率上限仍 1920（用户要画质优先、不降分辨率）。带 SOI/EOI 校验，损坏缓存绝不破环显示。

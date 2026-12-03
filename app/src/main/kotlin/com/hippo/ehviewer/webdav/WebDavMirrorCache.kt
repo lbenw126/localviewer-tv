@@ -4,6 +4,7 @@ import com.ehviewer.core.database.model.WebDavSourceEntity
 import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.library.RemoteFileStat
+import com.hippo.ehviewer.library.RemoteRangeNotSupportedException
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
@@ -15,9 +16,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -35,12 +40,20 @@ import splitties.init.appCtx
  * into local `RandomAccessFile` seeks; after a few pages the reader is reading entirely
  * from disk, which is what makes continuous page turns fast.
  *
+ * Download order (v1.0.9): the ZIP central directory lives at the **tail**, so a plain
+ * head-to-tail mirror forces the first directory read over the network. We instead fetch
+ * in parallel ranges: the tail chunk (EOCD + CD) and head chunk (first pages) first, then
+ * the middle split into N ranges. A small monotonic range table tracks which bytes are
+ * local; [readAt] serves any covered range from disk and falls back to a Range GET for
+ * the rest, so the first open never blocks and directory/page reads hit disk early.
+ * If the server refuses Range we fall back to a single sequential GET (legacy behaviour).
+ *
  * Design constraints (TV):
- * - **No extra RAM**: only a 256 KiB copy buffer; no in-memory block LRU. The mirror
- *   lives entirely on disk. `readAt` copies straight from [RandomAccessFile] into the
- *   caller's buffer.
+ * - **No extra RAM**: only 256 KiB copy buffers (one per parallel range); no in-memory
+ *   block LRU. The mirror lives entirely on disk. `readAt` copies straight from
+ *   [RandomAccessFile] into the caller's buffer.
  * - **Non-blocking first open**: [MirroredArchiveByteSource.readAt] never waits for the
- *   download. Bytes already mirrored are read locally; the rest fall back to the
+ *   download. Already-downloaded ranges are read locally; the rest fall back to the
  *   underlying Range source, so the first page appears while the mirror fills.
  * - **Bounded disk**: [MAX_BYTES] total, LRU-evicted by file mtime. The currently open
  *   mirror is pinned and never evicted mid-read.
@@ -129,7 +142,7 @@ object WebDavMirrorCache {
     }
 
     /**
-     * One archive's on-disk mirror. The download runs on a single coroutine; [readAt]
+     * One archive's on-disk mirror. Ranges download in parallel on [scope]; [readAt]
      * may be called concurrently from the native archive thread.
      */
     class MirrorEntry internal constructor(
@@ -140,8 +153,13 @@ object WebDavMirrorCache {
         private val remote: String,
         val size: Long,
     ) : Closeable {
-        /** Highest byte offset (exclusive) fully written to disk. */
-        private val mirroredUpTo = AtomicLong(0L)
+        /**
+         * Downloaded byte ranges, as (start inclusive, end exclusive) pairs sorted by
+         * start. Written by the download coroutine(s), read by [readAt]. A
+         * `CopyOnWriteArrayList` keeps [readAt] lock-free and consistent during updates.
+         */
+        private val ranges = java.util.concurrent.CopyOnWriteArrayList<Pair<Long, Long>>()
+        private val rangeLock = Any()
         private val complete = AtomicBoolean(false)
         private val closed = AtomicBoolean(false)
         private var job: Job? = null
@@ -150,34 +168,86 @@ object WebDavMirrorCache {
         init {
             file.parentFile?.mkdirs()
             if (file.isFile && file.length() == size && size > 0L) {
-                mirroredUpTo.set(size)
+                ranges.add(0L to size)
                 complete.set(true)
             } else {
-                // Stale/partial mirror from a previous session: restart from scratch.
-                // (Resume is possible but the remote may have changed underneath; the
-                // key already encodes size+mtime, so a same-key partial is safe to resume.)
-                val existing = if (file.isFile) file.length() else 0L
-                if (existing in 1 until size) mirroredUpTo.set(existing)
+                // Partial mirror from a previous session: ranges aren't persisted, so we
+                // can't know which bytes are valid after a segmented/parallel write. Start
+                // over — the key already encodes size+mtime, so a rewritten remote gets a
+                // different key and the stale file ages out via quota.
                 start()
             }
+        }
+
+        /** Add/merge a freshly downloaded contiguous range and keep it sorted. */
+        private fun markRange(start: Long, end: Long) {
+            if (end <= start) return
+            synchronized(rangeLock) {
+                // Merge adjacent/overlapping ranges so the table stays tiny (typically 2–8).
+                val merged = java.util.concurrent.CopyOnWriteArrayList<Pair<Long, Long>>()
+                merged.addAll(ranges)
+                merged.add(start to end)
+                merged.sortWith(compareBy { it.first })
+                val compact = java.util.concurrent.CopyOnWriteArrayList<Pair<Long, Long>>()
+                for ((s, e) in merged) {
+                    val last = compact.lastOrNull()
+                    if (last != null && s <= last.second) {
+                        compact[compact.size - 1] = last.first to maxOf(last.second, e)
+                    } else {
+                        compact.add(s to e)
+                    }
+                }
+                ranges.clear()
+                ranges.addAll(compact)
+            }
+        }
+
+        private suspend fun downloadRange(start: Long, endExclusive: Long) {
+            val last = endExclusive - 1L
+            WebDavClient.downloadMirroredRange(
+                source = source,
+                password = password,
+                relativeFilePath = remote,
+                file = file,
+                startOffset = start,
+                endOffset = last,
+                onWritten = { written -> markRange(start, written + 1L) },
+            )
+            markRange(start, endExclusive)
         }
 
         private fun start() {
             job = scope.launch {
                 try {
-                    val append = mirroredUpTo.get() > 0L && mirroredUpTo.get() < size
-                    WebDavClient.downloadMirrored(
-                        source = source,
-                        password = password,
-                        relativeFilePath = remote,
-                        file = file,
-                        startOffset = if (append) mirroredUpTo.get() else 0L,
-                        onProgress = { written -> mirroredUpTo.set(written) },
-                    )
+                    // Ensure the file is at least `size` bytes so sparse writes at tail/CD
+                    // offsets are valid; the final sequential GET (if fallback) sets exact length.
+                    if (!file.isFile || file.length() < size) {
+                        RandomAccessFile(file, "rw").use { it.setLength(size) }
+                    }
+                    var rangeRefused = false
+                    try {
+                        downloadSegmented()
+                    } catch (e: RemoteRangeNotSupportedException) {
+                        // Server ignores Range → fall back to one sustained sequential GET.
+                        logcat(TAG) { "Range unsupported, falling back to sequential mirror" }
+                        rangeRefused = true
+                    }
+                    if (rangeRefused) {
+                        ranges.clear()
+                        WebDavClient.downloadMirrored(
+                            source = source,
+                            password = password,
+                            relativeFilePath = remote,
+                            file = file,
+                            startOffset = 0L,
+                            onProgress = { written -> markRange(0L, written) },
+                        )
+                        markRange(0L, size)
+                    }
                     complete.set(true)
                     if (!closed.get()) trim()
                 } catch (e: CancellationException) {
-                    // reader closed / app stopped — leave the partial for next resume
+                    // reader closed / app stopped — leave partial ranges for next session
                 } catch (e: Throwable) {
                     logcat(TAG, e)
                 }
@@ -185,28 +255,69 @@ object WebDavMirrorCache {
         }
 
         /**
-         * Read from the local mirror. Returns bytes copied, or -1 when nothing is
-         * available yet at [offset] (caller then falls back to a Range GET).
+         * Fetch the ZIP tail (EOCD + central directory) and head (first pages) first,
+         * then the middle in parallel slices capped by the configured download slots.
+         */
+        private suspend fun downloadSegmented() = coroutineScope {
+            val slots = Settings.webDavDownloadSlots.value
+                .coerceIn(2, 8)
+            val chunk = when {
+                size < 512L * 1024L -> size
+                size < 8L * 1024L * 1024L -> 256L * 1024L
+                else -> 1024L * 1024L
+            }
+            // Tail chunk holds EOCD (last 64 KiB) + central directory; make it generous.
+            val tailStart = maxOf(0L, size - maxOf(chunk * 2L, 128L * 1024L))
+            val headEnd = minOf(size, chunk)
+            val jobs = ArrayList<Deferred<Unit>>()
+            // Tail (EOCD + central directory) — highest priority for first directory read.
+            jobs += async { downloadRange(tailStart, size) }
+            // When tailStart == 0 the tail slice already covers the whole file (small
+            // archive). Otherwise cover [0, tailStart) with a head slice + middle slices.
+            if (tailStart > 0L) {
+                jobs += async { downloadRange(0L, headEnd) }
+                // Middle slice split across parallel slots; downloadGate caps concurrency.
+                val slice = maxOf((tailStart - headEnd) / slots, chunk)
+                var s = headEnd
+                while (s < tailStart) {
+                    val e = minOf(s + slice, tailStart)
+                    jobs += async { downloadRange(s, e) }
+                    s = e
+                }
+            }
+            jobs.awaitAll()
+        }
+
+        /**
+         * Read from the local mirror. Returns bytes copied, or -1 when [offset] is not
+         * in any downloaded range yet (caller then falls back to a Range GET).
          * Never blocks on the download.
          */
         fun readAt(offset: Long, buf: ByteArray, off: Int, len: Int): Int {
             if (len <= 0) return 0
             if (closed.get()) return -1
-            val available = mirroredUpTo.get()
-            if (offset >= available) return -1
-            val want = minOf(len.toLong(), available - offset, size - offset).toInt()
-            if (want <= 0) return -1
+            if (offset >= size) return -1
+            // Longest readable span starting at offset, bounded to one downloaded range.
+            var want = 0L
+            for ((s, e) in ranges) {
+                if (offset in s until e) {
+                    want = minOf(len.toLong(), e - offset, size - offset)
+                    break
+                }
+            }
+            if (want <= 0L) return -1
             return synchronized(fileLock) {
                 try {
                     RandomAccessFile(file, "r").use { raf ->
                         raf.seek(offset)
-                        var total = 0
-                        while (total < want && !closed.get()) {
-                            val n = raf.read(buf, off + total, want - total)
+                        var total = 0L
+                        val target = want.toInt()
+                        while (total < target && !closed.get()) {
+                            val n = raf.read(buf, off + total.toInt(), target - total.toInt())
                             if (n <= 0) break
                             total += n
                         }
-                        if (total > 0) total else -1
+                        if (total > 0) total.toInt() else -1
                     }
                 } catch (e: Throwable) {
                     -1
