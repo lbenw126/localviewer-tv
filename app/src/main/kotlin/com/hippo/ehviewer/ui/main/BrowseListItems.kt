@@ -80,6 +80,7 @@ import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.coil.CoverThumb
+import com.hippo.ehviewer.ui.tv.tvFocusRing
 import com.hippo.ehviewer.coil.coverThumbRequest
 import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.image.hdr.isRawStillExtension
@@ -581,8 +582,8 @@ fun BrowseFavoriteTitle(
     val inline = mapOf(
         starId to InlineTextContent(
             Placeholder(
-                width = 18.sp,
-                height = 18.sp,
+                width = 24.sp,
+                height = 24.sp,
                 placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
             ),
         ) {
@@ -1079,7 +1080,7 @@ fun BrowseDirectoryGridItem(
     ElevatedCard(
         onClick = tap?.toggle ?: onClick,
         onLongClick = tap?.toggle ?: (onLongClick ?: onClick),
-        modifier = modifier.fillMaxWidth().aspectRatio(aspectRatio),
+        modifier = modifier.fillMaxWidth().aspectRatio(aspectRatio).tvFocusRing(),
         colors = if (tap?.selected == true && useCardStyle && !useThumbStyle) {
             folderSelectedCardColors()
         } else {

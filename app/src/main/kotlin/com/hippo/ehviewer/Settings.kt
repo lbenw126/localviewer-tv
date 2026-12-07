@@ -334,14 +334,16 @@ object Settings : DataStorePreferences(null) {
      * Default false (current: FAB when main nav is hidden; top-bar back = go up).
      */
     val hideBackToFab = boolPref("hide_back_to_fab", false)
-    val listThumbSize = intPref("list_tile_size", 40)
+    // TV build: larger list thumbnails for legibility at viewing distance.
+    val listThumbSize = intPref("list_tile_size", 56)
     val detailSize = intPref("detail_size_2", 0)
 
     /** Slider bounds for [gridCellSize]. Step divides the range so every stop lands on a dp. */
     const val GRID_CELL_MIN_DP = 50
     const val GRID_CELL_MAX_DP = 200
     const val GRID_CELL_STEP_DP = 10
-    const val GRID_CELL_DEFAULT_DP = 100
+    // TV build: larger default cell so cover grids are readable from a sofa.
+    const val GRID_CELL_DEFAULT_DP = 160
 
     /**
      * Target grid-cell edge in dp. The grid uses this as a minimum, then stretches

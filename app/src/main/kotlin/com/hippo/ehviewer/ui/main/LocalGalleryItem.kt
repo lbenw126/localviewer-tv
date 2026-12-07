@@ -72,6 +72,7 @@ import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.coil.CoverThumb
+import com.hippo.ehviewer.ui.tv.tvFocusRing
 import com.hippo.ehviewer.coil.coverThumbRequest
 import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.library.ArchiveCoverCache
@@ -1049,7 +1050,7 @@ private fun HistoryGridItemCard(
         historyCoverKey(info)
     }
     ElevatedCard(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().tvFocusRing(),
         onClick = onClick,
         onLongClick = onLongClick,
         colors = GalleryGridDefaults.cardColors(),
@@ -1155,7 +1156,7 @@ private fun LocalGalleryGridItemCard(
     val namePadBottom = GalleryGridDefaults.namePaddingBottom()
     val gridDecodePx = GalleryGridDefaults.gridDecodePx()
     ElevatedCard(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().tvFocusRing(),
         onClick = onClick,
         onLongClick = onLongClick,
         colors = GalleryGridDefaults.cardColors(),

@@ -62,12 +62,12 @@ internal fun captionBelowNameHeight(maxLines: Int = 2): Dp = with(LocalDensity.c
 internal fun CaptionBelowPageBadge(text: String, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
-            .padding(4.dp)
-            .defaultMinSize(minWidth = 28.dp)
-            .height(20.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .padding(6.dp)
+            .defaultMinSize(minWidth = 40.dp)
+            .height(28.dp)
+            .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.error)
-            .padding(horizontal = 3.dp),
+            .padding(horizontal = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onError)
@@ -187,10 +187,14 @@ object GalleryGridDefaults {
         .width(width)
         .aspectRatio(historyAspectRatio())
 
+    /** TV build floor: cover cells below this are too small to read at TV distance. */
+    private const val TV_MIN_CELL_DP = 160
+
     @Composable
     fun cellSize(): Dp {
         val stored by Settings.gridCellSize.collectAsState()
         val dp = stored.coerceIn(Settings.GRID_CELL_MIN_DP, Settings.GRID_CELL_MAX_DP)
+            .coerceAtLeast(TV_MIN_CELL_DP)
         return dp.dp
     }
 

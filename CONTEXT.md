@@ -18,16 +18,24 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.0.9-tv** |
-| versionCode（内部） | **58** |
+| versionName（用户可见） | **1.1.0-tv** |
+| versionCode（内部） | **59** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
-| 最新 APK | `/workspace/LocalViewer-TV-v1.0.9-tailparallel-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
-| 大小 | arm64 约 58 MB / armeabi 约 49 MB（R8 压缩） |
-| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（有闪退 bug，勿用）；1.0.6 在 `.../1.0.6/`；1.0.7 在 `.../1.0.7/`；1.0.8 在 `.../1.0.8/`；1.0.9 在 `.../1.0.9/`（两个 ABI 已上传，2026-12-03 11:58） |
+| 最新 APK | `/workspace/LocalViewer-TV-v1.1.0-tvui-arm64-v8a.apk` / `...-armeabi-v7a.apk` |
+| 大小 | arm64 约 57 MB / armeabi 约 48 MB（R8 压缩） |
+| 光鸭状态 | 1.0.2 在 `myprom/LocalViewer-TV-Android9/1.0.2/`；1.0.3 在 `.../1.0.3/`；1.0.4 在 `.../1.0.4/`；1.0.5 在 `.../1.0.5/`（有闪退 bug，勿用）；1.0.6 在 `.../1.0.6/`；1.0.7 在 `.../1.0.7/`；1.0.8 在 `.../1.0.8/`；1.0.9 在 `.../1.0.9/`（两个 ABI 已上传，2026-12-03 11:58）；源码包 `LocalViewer-TV-v1.0.9-tv-source.zip` 也在 `.../1.0.9/`（2026-12-06） |
 
-**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 58。
+**版本号规则（用户 2026-12-02 明确要求）**：从 `1.0.1` 起启用独立编号体系，后续依次 `1.0.2`、`1.0.3`……不再跟随上游 1.14.x，避免与别人作品混淆。`versionName` 是对外编号；`versionCode` 必须单调递增以保证覆盖安装（不能重置为 1），当前 59。
 
-历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → 1.0.5-tv(c54, 修颜色偏蓝 + 分辨率上限 1920 + 预取 5 + 落盘缓存【**闪退，废弃**】) → 1.0.6-tv(c55, 修 1.0.5 打开图片闪退：setPixels 替代 asIntBuffer 直灌 + 预取回退 4) → 1.0.7-tv(c56, 修复落盘缓存从未生效：JXL 页改走磁盘 + 后台预解码落盘 + 预取谨慎加到 5) → 1.0.8-tv(c57, 落盘缓存改 JPEG 体积降 25 倍 + 打开漫画一次性批量预热前 16 页 + 并发解码默认 1) → **1.0.9-tv(c58, WebDAV 镜像改尾部优先 + 分段并行下载：ZIP 目录/首页先落盘，大包填满更快)**。
+历史版本对照：1.14.6-tv(c46) → 1.14.7 → 1.15.0-tv(c48, 预转换) → 1.16.0-tv(c49, 直解) → 1.0.1-tv(c50, 新编号起点) → 1.0.2-tv(c51, GitHub 干净起点) → 1.0.3-tv(c52, WebDAV zip 磁盘镜像加速) → 1.0.4-tv(c53, JXL 按屏幕分辨率直解 + 消除 Java 逐像素循环) → 1.0.5-tv(c54, 修颜色偏蓝 + 分辨率上限 1920 + 预取 5 + 落盘缓存【**闪退，废弃**】) → 1.0.6-tv(c55, 修 1.0.5 打开图片闪退：setPixels 替代 asIntBuffer 直灌 + 预取回退 4) → 1.0.7-tv(c56, 修复落盘缓存从未生效：JXL 页改走磁盘 + 后台预解码落盘 + 预取谨慎加到 5) → 1.0.8-tv(c57, 落盘缓存改 JPEG 体积降 25 倍 + 打开漫画一次性批量预热前 16 页 + 并发解码默认 1) → 1.0.9-tv(c58, WebDAV 镜像改尾部优先 + 分段并行下载：ZIP 目录/首页先落盘，大包填满更快) → **1.1.0-tv(c59, TV 界面放大 1.4 倍 + 网格/图标放大 + 遥控器焦点与 Enter/Menu 键完整适配，底层逻辑零改动)**。
+
+### 2.0f 1.1.0 TV 界面放大 + 遥控器完整适配（用户 2026-12-07 反馈「元素太小、操作要适配遥控器」，选「较大 + 完整适配」；底层逻辑零改动）
+- **范围**：只改 UI 展示层与输入处理层；解码/缓存/镜像/WebDAV/JXL 一律未动；设置页 UI 不改动。
+- **文字**：`ui/theme/Theme.kt` 新增 `TvTypography`（M3 默认每个 TextStyle 的 fontSize+lineHeight ×1.4），在 `EhTheme` 的 `MaterialTheme` 注入，所有 `typography.*` 消费者统一放大。
+- **尺寸**：`Settings.kt` `GRID_CELL_DEFAULT_DP` 100→160、`list_tile_size` 40→56；`GalleryGrid.kt` 加 TV 下限 160dp + 页码徽章放大；`BrowseScreen.kt` 网格 `Adaptive(140→200dp)`、收藏卡高 120→160dp；`BrowseListItems.kt` 内联星标 18→24sp；`ExplorerSidePanel.kt` 图标 20/32→28/44dp；`ReaderScreenWidget.kt` 元数据 16/22→20/26sp。
+- **焦点**：`ui/tv/TvFocus.kt` 新增 `Modifier.tvFocusRing()`（4dp 边框 + 12% 主色背景高亮，不新增 focusable 节点），接到 `LocalGalleryItem.kt` / `BrowseListItems.kt` 网格卡片；`TvInitialFocus` 初始抢焦点延迟 300→600ms。
+- **遥控器**：`reader/KeyEventHandler.kt` 新增 `pageKeysEnabled`（菜单可见时方向键不翻页，交还焦点系统）+ `Enter`/`NumPadEnter`/`Menu` 呼出菜单；`ReaderScreen.kt` 传 `pageKeysEnabled={!appbarVisible}`、`onToggleMenu`，并在菜单关闭时把焦点还给根框恢复翻页。保留上下左右/PageUpDown/音量键原有语义。
+- **编译注意**：wrapper 缓存损坏时会尝试联网下 Gradle 失败，直接用本地 `/tmp/lv-tools/gradle-9.8.0/bin/gradle assembleDefaultDebug --no-daemon -Porg.gradle.java.installations.paths=/opt/jdk25`（JDK 25 在 `/opt/jdk25`）。
 
 ### 2.0e 1.0.9 大包镜像提速（用户 2026-12-03 反馈「超过 500MB 较慢」，选做尾部优先 + 分段并行；无大小硬限制）
 - **澄清**：当前版本对压缩包大小**没有阅读硬限制**（打开仅判断 size>0）。代码里 100/128MB 只是"下载/另存"确认阈值，64MB 是单页解压上限/ZIP 目录上限，8MB 是镜像下限，2GB 是镜像总配额（LRU，可调 256–8192MB）——都不是阅读限制。

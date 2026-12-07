@@ -16,6 +16,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -193,7 +194,10 @@ fun EhTheme(
         }
     }
 
-    MaterialTheme(colorScheme = colors, motionScheme = CustomMotionScheme) {
+    // TV: M3 default type styles are ~12sp for body/label, too small to read from a
+    // sofa. Use a scaled-up Typography so every MaterialTheme.typography.* consumer
+    // grows uniformly without touching each call site. Layout logic stays unchanged.
+    MaterialTheme(colorScheme = colors, typography = TvTypography, motionScheme = CustomMotionScheme) {
         val scrollbarStyle = scrollbarStyle(color = MaterialTheme.colorScheme.primary)
         CompositionLocalProvider(
             LocalContentColor provides MaterialTheme.colorScheme.onBackground,
@@ -227,3 +231,27 @@ fun extractWallPaperPalette(): WallPaperPalette? {
 object CustomMotionScheme : MotionScheme by MotionScheme.expressive() {
     override fun <T> defaultSpatialSpec() = defaultEffectsSpec<T>()
 }
+
+/**
+ * TV-facing typography. Material 3's default styles size body/label text around
+ * 12-14sp, which is hard to read at TV viewing distance. Every style is scaled by
+ * [SCALE] (fontSize + lineHeight together, so line spacing stays proportional).
+ * Only visual sizes change; no layout or business logic is affected.
+ */
+private val TvTypographyScale = 1.4f
+
+private fun androidx.compose.material3.Typography.scaled(): androidx.compose.material3.Typography {
+    fun s(style: androidx.compose.ui.text.TextStyle) = style.copy(
+        fontSize = style.fontSize * TvTypographyScale,
+        lineHeight = style.lineHeight * TvTypographyScale,
+    )
+    return copy(
+        displayLarge = s(displayLarge), displayMedium = s(displayMedium), displaySmall = s(displaySmall),
+        headlineLarge = s(headlineLarge), headlineMedium = s(headlineMedium), headlineSmall = s(headlineSmall),
+        titleLarge = s(titleLarge), titleMedium = s(titleMedium), titleSmall = s(titleSmall),
+        bodyLarge = s(bodyLarge), bodyMedium = s(bodyMedium), bodySmall = s(bodySmall),
+        labelLarge = s(labelLarge), labelMedium = s(labelMedium), labelSmall = s(labelSmall),
+    )
+}
+
+val TvTypography: Typography = Typography().scaled()

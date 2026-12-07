@@ -512,7 +512,7 @@ fun AnimatedVisibilityScope.BrowseScreen(navigator: DestinationsNavigator) = Scr
         val gridInset = 12.dp
         if (gridView) {
             FastScrollLazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 140.dp),
+                columns = GridCells.Adaptive(minSize = 200.dp),
                 state = gridState,
                 modifier = Modifier
                     .padding(padding)
@@ -827,9 +827,9 @@ internal fun BrowseRootCard(
     com.ehviewer.core.ui.component.ElevatedCard(
         onClick = onClick,
         onLongClick = onLongClick,
-        modifier = Modifier.fillMaxWidth().height(120.dp),
+        modifier = Modifier.fillMaxWidth().height(160.dp),
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             icon()
             BrowseFavoriteTitle(name = title, favorited = favorited)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2)

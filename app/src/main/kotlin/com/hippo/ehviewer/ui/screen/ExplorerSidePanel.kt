@@ -171,10 +171,10 @@ private class PanelCloseGuard {
     var snapOnCancel: Boolean = true
 }
 
-private val ExplorerListIconSize = 20.dp
-private val ExplorerListIconSizeTablet = 26.dp
-private val ExplorerGridIconSize = 32.dp
-private val ExplorerGridIconSizeTablet = 32.dp
+private val ExplorerListIconSize = 28.dp
+private val ExplorerListIconSizeTablet = 32.dp
+private val ExplorerGridIconSize = 44.dp
+private val ExplorerGridIconSizeTablet = 44.dp
 private val LocalExplorerTablet = compositionLocalOf { false }
 private val LocalExplorerActionColor = compositionLocalOf<Color?> { null }
 private val PanelMargin = 16.dp

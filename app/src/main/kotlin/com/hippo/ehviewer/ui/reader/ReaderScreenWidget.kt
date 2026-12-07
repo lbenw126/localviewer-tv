@@ -118,9 +118,9 @@ internal fun BoxScope.ReaderScreenWidget(page: Page?, slideshow: Boolean, source
             )
         }
         if (showExifInfo && metadata != null) {
-            metadata.cameraModel?.let { Text(it, style = style, fontSize = 16.sp, lineHeight = 22.sp) }
+            metadata.cameraModel?.let { Text(it, style = style, fontSize = 20.sp, lineHeight = 26.sp) }
             if (showLensModel) {
-                metadata.lensModel?.let { Text(it, style = style, fontSize = 16.sp, lineHeight = 22.sp) }
+                metadata.lensModel?.let { Text(it, style = style, fontSize = 20.sp, lineHeight = 26.sp) }
             }
         }
         if (showImageInfo && metadata != null) {
@@ -129,7 +129,7 @@ internal fun BoxScope.ReaderScreenWidget(page: Page?, slideshow: Boolean, source
             val extension = sourceName?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT)
             val fileSize = metadata.fileSize?.takeIf { it > 0 }?.let(FileUtils::humanReadableByteCount)
             val imageInfo = listOfNotNull(dimensions, depth, extension, fileSize).joinToString(" · ")
-            if (imageInfo.isNotEmpty()) Text(imageInfo, style = style, fontSize = 16.sp, lineHeight = 22.sp)
+            if (imageInfo.isNotEmpty()) Text(imageInfo, style = style, fontSize = 20.sp, lineHeight = 26.sp)
         }
         if (showExifInfo && metadata != null) {
             val number = remember(locale) { DecimalFormat("0.####") }
@@ -143,7 +143,7 @@ internal fun BoxScope.ReaderScreenWidget(page: Page?, slideshow: Boolean, source
                     stringResource(R.string.slideshow_info_focal_length, number.format(it))
                 },
             ).joinToString(" · ")
-            if (camera.isNotEmpty()) Text(camera, style = style, fontSize = 16.sp, lineHeight = 22.sp)
+            if (camera.isNotEmpty()) Text(camera, style = style, fontSize = 20.sp, lineHeight = 26.sp)
         }
         if (showColorSpace && metadata != null) {
             val colorSpace = metadata.colorSpace?.trim()?.takeUnless { it.isEmpty() || it.equals("Unknown", ignoreCase = true) }?.let {
@@ -164,11 +164,11 @@ internal fun BoxScope.ReaderScreenWidget(page: Page?, slideshow: Boolean, source
             }
             val animated = if (metadata.animated) stringResource(R.string.slideshow_info_animated) else null
             val colorInfo = listOfNotNull(colorSpace, dynamicRange, transfer, animated).joinToString(" · ")
-            if (colorInfo.isNotEmpty()) Text(colorInfo, style = style, fontSize = 16.sp, lineHeight = 22.sp)
+            if (colorInfo.isNotEmpty()) Text(colorInfo, style = style, fontSize = 20.sp, lineHeight = 26.sp)
         }
         if (showFileName) {
             sourceName?.replace('\\', '/')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let {
-                Text(it, style = style, fontSize = 16.sp, lineHeight = 22.sp)
+                Text(it, style = style, fontSize = 20.sp, lineHeight = 26.sp)
             }
         }
     }

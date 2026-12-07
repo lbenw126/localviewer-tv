@@ -1063,12 +1063,17 @@ fun ReaderScreen(pageLoader: ReaderSession, info: BaseGalleryInfo?, args: Reader
             }
         }
     }
+    val toggleReaderMenu: () -> Unit = { appbarVisible = !appbarVisible }
     Box(
         Modifier.keyEventHandler(
             volumeKeysEnabled = { volumeKeysMode != Settings.READER_VOLUME_KEYS_OFF && !appbarVisible },
             volumeKeysInverted = { volumeKeysInverted },
             movePrevious = movePreviousPage,
             moveNext = moveNextPage,
+            // While the menu is open, D-pad must move focus inside the app bar instead
+            // of flipping pages, otherwise TV users cannot reach any menu control.
+            pageKeysEnabled = { !appbarVisible },
+            onToggleMenu = toggleReaderMenu,
             volumePrevious = {
                 if (volumeKeysMode == Settings.READER_VOLUME_KEYS_CHANGE_GALLERIES) {
                     goFolder(next = false)
@@ -1087,6 +1092,14 @@ fun ReaderScreen(pageLoader: ReaderSession, info: BaseGalleryInfo?, args: Reader
     ) {
         LaunchedEffect(Unit) {
             focusRequester.requestFocus()
+        }
+        // When the reader menu closes, return focus to the root so D-pad page-turning
+        // works again (focus may have moved onto an app-bar button while it was open).
+        LaunchedEffect(appbarVisible) {
+            if (!appbarVisible) {
+                kotlinx.coroutines.delay(50)
+                runCatching { focusRequester.requestFocus() }
+            }
         }
         syncState.Sync(
             webtoon = isWebtoon,
