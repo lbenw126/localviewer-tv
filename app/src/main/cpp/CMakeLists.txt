@@ -199,9 +199,14 @@ set(EHVIEWER_RUST_FEATURES $<IF:$<VERSION_GREATER_EQUAL:${ANDROID_NATIVE_API_LEV
 # chain. A dedicated JNI decodes JXL -> RGBA8888 and Kotlin encodes a PNG, so TV
 # builds on Android 9 can display JXL without linking libjxl/skcms/ultrahdr.
 list(APPEND EHVIEWER_RUST_FEATURES jxl-decoder)
+# Force the Rust staticlib (incl. the jxl-rs TV soft-decoder) to build with the
+# optimized `release` profile even for Debug APKs. Previously every APK shipped
+# an unoptimized cargo `dev` build, so Cargo.toml's lto/codegen-units=1 never took
+# effect and JXL software decode was several times slower than necessary.
 corrosion_import_crate(
         MANIFEST_PATH ../rust/Cargo.toml
         LOCKED
+        PROFILE release
         FEATURES ${EHVIEWER_RUST_FEATURES}
         FLAGS $<$<NOT:$<CONFIG:Debug>>:-Z build-std -Z build-std-features=>
 )
