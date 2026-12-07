@@ -433,6 +433,16 @@ object WebDavClient {
     }
 
     /**
+     * Dedicated low-concurrency gate for background whole-file archive mirroring.
+     * Kept deliberately separate from [downloadGate] (foreground page/Range reads):
+     * a large archive's segmented mirror download must never occupy all foreground
+     * slots, otherwise every page turn queues behind the download and feels frozen
+     * (10s/page on 500MB+ archives). With this split the foreground always has its
+     * own slots, so page turns stay responsive while the mirror fills in the background.
+     */
+    private val mirrorGate = Semaphore(2)
+
+    /**
      * Dedicated CIO workers with [TrafficStats] tag set for the whole thread lifetime
      * so [SocketChannel] opens are not UntaggedSocketViolation in debug StrictMode.
      */
@@ -898,7 +908,7 @@ object WebDavClient {
         onProgress: (Long) -> Unit = {},
     ): Unit = withIOContext {
         val downloadContext = coroutineContext
-        downloadGate().withPermit {
+        mirrorGate.withPermit {
             withTransportRetry {
                 val url = absoluteUrl(source, relativeFilePath)
                 val auth = basicAuthHeader(source.username, password)
@@ -962,7 +972,7 @@ object WebDavClient {
     ): Int = withIOContext {
         require(startOffset >= 0L && endOffset >= startOffset)
         val downloadContext = coroutineContext
-        downloadGate().withPermit {
+        mirrorGate.withPermit {
             withTransportRetry {
                 val url = absoluteUrl(source, relativeFilePath)
                 val auth = basicAuthHeader(source.username, password)

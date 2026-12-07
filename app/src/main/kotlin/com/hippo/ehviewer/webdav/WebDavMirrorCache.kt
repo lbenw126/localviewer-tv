@@ -255,12 +255,17 @@ object WebDavMirrorCache {
         }
 
         /**
-         * Fetch the ZIP tail (EOCD + central directory) and head (first pages) first,
-         * then the middle in parallel slices capped by the configured download slots.
+         * Fetch the ZIP tail (EOCD + central directory) first so the first directory
+         * read hits disk, then stream the body in small consecutive blocks starting
+         * at byte 0. Page turns are strictly sequential and ZIP members are laid out
+         * in the same order, so a contiguous mirrored front from the head means each
+         * page is already local right before the reader reaches it. The old strategy
+         * (a few large middle slices scattered across the file) left holes that forced
+         * foreground Range GETs. Downloads run through the 2-permit [WebDavClient]
+         * mirror gate (FIFO), so only two small blocks are ever in flight — no burst
+         * of concurrent GETs that could starve foreground page reads.
          */
         private suspend fun downloadSegmented() = coroutineScope {
-            val slots = Settings.webDavDownloadSlots.value
-                .coerceIn(2, 8)
             val chunk = when {
                 size < 512L * 1024L -> size
                 size < 8L * 1024L * 1024L -> 256L * 1024L
@@ -268,22 +273,18 @@ object WebDavMirrorCache {
             }
             // Tail chunk holds EOCD (last 64 KiB) + central directory; make it generous.
             val tailStart = maxOf(0L, size - maxOf(chunk * 2L, 128L * 1024L))
-            val headEnd = minOf(size, chunk)
             val jobs = ArrayList<Deferred<Unit>>()
             // Tail (EOCD + central directory) — highest priority for first directory read.
-            jobs += async { downloadRange(tailStart, size) }
-            // When tailStart == 0 the tail slice already covers the whole file (small
-            // archive). Otherwise cover [0, tailStart) with a head slice + middle slices.
-            if (tailStart > 0L) {
-                jobs += async { downloadRange(0L, headEnd) }
-                // Middle slice split across parallel slots; downloadGate caps concurrency.
-                val slice = maxOf((tailStart - headEnd) / slots, chunk)
-                var s = headEnd
-                while (s < tailStart) {
-                    val e = minOf(s + slice, tailStart)
-                    jobs += async { downloadRange(s, e) }
-                    s = e
-                }
+            if (tailStart < size) jobs += async { downloadRange(tailStart, size) }
+            // Body: fixed small blocks in file order from the head upward. Keeping the
+            // ranges contiguous matches sequential reading and advances the local
+            // watermark steadily instead of scattering large parallel slices.
+            val block = 4L * 1024L * 1024L
+            var s = 0L
+            while (s < tailStart) {
+                val e = minOf(s + block, tailStart)
+                jobs += async { downloadRange(s, e) }
+                s = e
             }
             jobs.awaitAll()
         }
