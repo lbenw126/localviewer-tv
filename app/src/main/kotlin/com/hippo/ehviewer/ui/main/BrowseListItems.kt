@@ -623,7 +623,8 @@ internal fun BrowseFolderListItem(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = leadHeight)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .tvFocusRing(),
         verticalAlignment = verticalAlignment,
     ) {
         Box(Modifier.padding(end = 16.dp), contentAlignment = Alignment.Center) {
@@ -2483,7 +2484,7 @@ private fun BrowseGridCellCard(
     val namePadH = GalleryGridDefaults.namePaddingH()
     val namePadBottom = GalleryGridDefaults.namePaddingBottom()
     ElevatedCard(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().tvFocusRing(),
         onClick = tap?.toggle ?: onClick,
         onLongClick = tap?.toggle ?: longClick,
         colors = if (tap?.selected ?: highlighted) folderSelectedCardColors() else GalleryGridDefaults.cardColors(),

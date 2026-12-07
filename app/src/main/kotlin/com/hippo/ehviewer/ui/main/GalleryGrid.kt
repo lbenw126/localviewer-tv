@@ -44,6 +44,7 @@ import com.hippo.ehviewer.R
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.coil.CoverThumb
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.ui.tv.tvFocusRing
 
 internal fun captionBelowGridShape(aspectRatio: Float = SquareGridMode.SQUARE_ASPECT_RATIO) = if (aspectRatio < SquareGridMode.SQUARE_ASPECT_RATIO) {
     ShapeDefaults.Medium
@@ -83,7 +84,7 @@ internal fun CaptionBelowGridFrame(
 ) {
     val haptic = LocalHapticFeedback.current
     Column(
-        modifier = modifier.fillMaxWidth().combinedClickable(
+        modifier = modifier.fillMaxWidth().tvFocusRing().combinedClickable(
             interactionSource = null,
             indication = null,
             onClick = onClick,
