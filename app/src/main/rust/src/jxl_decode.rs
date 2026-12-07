@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use jxl::api::{
     AlphaMode, Endianness, Event, ExtraChannel, JxlBitDepth, JxlColorEncoding, JxlColorProfile,
-    JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlParallelRunner, JxlParallelRunnerFun,
+    JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlParallelRunner, JxlParallelRunnerFun,
     JxlPixelFormat, JxlPrimaries, JxlTransferFunction, JxlWhitePoint, ProfileLevel,
 };
 use jxl::image::JxlOutputBuffer;
@@ -251,6 +251,38 @@ extern "C" fn jxl_rs_set_format(decoder: &mut Decoder, format: i32, black: bool)
         return false;
     }
     decoder.sample_bytes = format.bytes_per_sample();
+    decoder.black_plane = black;
+    decoder.icc[0] = None;
+    true
+}
+
+/// Like jxl_rs_set_format, but requests BGRA byte order directly from jxl-rs.
+/// jxl-rs swaps channel 0/2 on save for Bgra (render/save.rs), emitting B,G,R,A —
+/// exactly the little-endian ARGB_8888 layout Android Bitmap expects. Decoding
+/// straight to BGRA removes the second full-frame RGBA->BGRA repack pass and its
+/// duplicate pixel buffer on the TV JXL path.
+#[unsafe(no_mangle)]
+extern "C" fn jxl_rs_set_format_bgra(decoder: &mut Decoder, black: bool) -> bool {
+    let Some(info) = decoder.inner.basic_info() else {
+        return false;
+    };
+    let mut pixel_format = JxlPixelFormat::rgba8(info.extra_channels.len());
+    pixel_format.color_type = JxlColorType::Bgra;
+    if black {
+        let Some(index) = info
+            .extra_channels
+            .iter()
+            .position(|c| c.ec_type == ExtraChannel::Black)
+        else {
+            return false;
+        };
+        let fmt = JxlDataFormat::U8 { bit_depth: 8 };
+        pixel_format.extra_channel_format[index] = Some(fmt);
+    }
+    if decoder.inner.set_pixel_format(pixel_format).is_err() {
+        return false;
+    }
+    decoder.sample_bytes = 1; // U8: 1 byte per sample; 4 channels are handled by the *4 stride below
     decoder.black_plane = black;
     decoder.icc[0] = None;
     true
@@ -676,20 +708,23 @@ pub fn decode_jxl_argb8(data: &[u8], target_edge: u32) -> Option<(Vec<u8>, u32, 
             return None;
         }
     }
-    if !unsafe { jxl_rs_set_format(&mut *decoder, 0, false) } {
+    // Decode straight into BGRA — no separate RGBA->BGRA repack pass and no
+    // second full-frame pixel buffer. jxl-rs emits B,G,R,A for the Bgra color
+    // type (it swaps channel 0/2 on save), exactly Android ARGB_8888 layout.
+    if !unsafe { jxl_rs_set_format_bgra(&mut *decoder, false) } {
         unsafe { jxl_rs_close(decoder) };
         return None;
     }
     let n = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    let mut rgba = vec![0u8; n];
+    let mut bgra = vec![0u8; n];
     let mut duration = 0.0f64;
     let rc = unsafe {
         jxl_rs_next(
             &mut *decoder,
             data.as_ptr(),
             data.len(),
-            rgba.as_mut_ptr(),
-            rgba.len(),
+            bgra.as_mut_ptr(),
+            bgra.len(),
             std::ptr::null_mut(),
             0,
             &mut duration,
@@ -712,19 +747,15 @@ pub fn decode_jxl_argb8(data: &[u8], target_edge: u32) -> Option<(Vec<u8>, u32, 
     };
 
     if out_w == w && out_h == h {
-        // No final rescale needed; just repack RGBA -> BGRA.
-        let mut bgra = vec![0u8; n];
-        for (d, s) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
-        }
+        // Decoder already emitted BGRA at the exact target — return it directly.
+        // No second full-frame pass, no duplicate pixel buffer.
         return Some((bgra, out_w, out_h));
     }
 
-    // Area-average box downscale to exact target, packing BGRA in the same pass.
-    let mut bgra = vec![0u8; (out_w as usize).checked_mul(out_h as usize)?.checked_mul(4)?];
+    // Area-average box downscale to the exact target. Source is already BGRA
+    // (B,G,R,A), so accumulate in place and write B,G,R,A straight out — no
+    // channel swap in this pass either.
+    let mut out = vec![0u8; (out_w as usize).checked_mul(out_h as usize)?.checked_mul(4)?];
     let x_ratio = w as f32 / out_w as f32;
     let y_ratio = h as f32 / out_h as f32;
     for oy in 0..out_h {
@@ -733,24 +764,24 @@ pub fn decode_jxl_argb8(data: &[u8], target_edge: u32) -> Option<(Vec<u8>, u32, 
         for ox in 0..out_w {
             let sx0 = (ox as f32 * x_ratio) as u32;
             let sx1 = (((ox + 1) as f32 * x_ratio) as u32).max(sx0 + 1).min(w);
-            let (mut r, mut g, mut b, mut a, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            let (mut b, mut g, mut r, mut a, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
             for sy in sy0..sy1 {
                 let row = sy as usize * w as usize * 4;
                 for sx in sx0..sx1 {
                     let p = row + sx as usize * 4;
-                    r += rgba[p] as u32;
-                    g += rgba[p + 1] as u32;
-                    b += rgba[p + 2] as u32;
-                    a += rgba[p + 3] as u32;
+                    b += bgra[p] as u32;
+                    g += bgra[p + 1] as u32;
+                    r += bgra[p + 2] as u32;
+                    a += bgra[p + 3] as u32;
                     count += 1;
                 }
             }
             let d = (oy as usize * out_w as usize + ox as usize) * 4;
-            bgra[d] = (b / count) as u8;
-            bgra[d + 1] = (g / count) as u8;
-            bgra[d + 2] = (r / count) as u8;
-            bgra[d + 3] = (a / count) as u8;
+            out[d] = (b / count) as u8;
+            out[d + 1] = (g / count) as u8;
+            out[d + 2] = (r / count) as u8;
+            out[d + 3] = (a / count) as u8;
         }
     }
-    Some((bgra, out_w, out_h))
+    Some((out, out_w, out_h))
 }

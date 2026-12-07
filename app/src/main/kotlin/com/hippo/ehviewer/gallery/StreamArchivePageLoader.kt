@@ -244,6 +244,9 @@ suspend inline fun <T> useStreamArchivePageLoader(
             // it never steals CPU/heap from an interactive page turn.
             val initialWarmupJob = AtomicReference<Job?>(null)
             val initialWarmupScheduled = AtomicBoolean(false)
+            // Live read-window snapshot so the one-shot opening warmup can retire
+            // pages the reader has already flipped past instead of burning CPU/IO.
+            val warmupWindowPages = AtomicReference<Set<Int>>(emptySet())
             val readyWaiters = ConcurrentHashMap<Int, CopyOnWriteArrayList<() -> Unit>>()
             val pagePaths = ConcurrentHashMap<Int, Path>()
             val ramPages = ConcurrentHashMap<Int, ByteArray>()
@@ -395,6 +398,9 @@ suspend inline fun <T> useStreamArchivePageLoader(
 
                     override fun onNavigation(demand: ReaderDemand) {
                         cancelStaleExtracts(demand.sourcePages, demand.decodedPages)
+                        // Publish the live read window so the one-shot opening
+                        // warmup can stop pre-decoding pages the user flipped past.
+                        warmupWindowPages.set(demand.sourcePages)
                         // Warmup only helps pages still in the read window; drop
                         // queued converts for pages the user navigated away from.
                         warmupJobs.cancelOutside(demand.sourcePages)
@@ -427,6 +433,11 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         val job = scope.launch(Dispatchers.IO) {
                             for (index in 0 until count) {
                                 ensureActive()
+                                // Stop pre-warming pages the reader has already
+                                // left behind. A fast flip past the opening pages
+                                // must not keep this batch burning CPU/IO for a
+                                // window nobody will look at — cancel it instead.
+                                if (index !in demandSourcePagesSnapshot()) break
                                 val ext = getExtension(index)
                                 if (!ext.equals("jxl", ignoreCase = true)) continue
                                 val primary = extractToCache(index) ?: continue
@@ -440,6 +451,9 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         }
                         initialWarmupJob.getAndSet(job)?.cancel()
                     }
+
+                    /** Live read-window snapshot used to retire stale warmup work. */
+                    fun demandSourcePagesSnapshot(): Set<Int> = warmupWindowPages.get()
 
                     override fun onForeground() {
                         extractJobs.cancelAll()

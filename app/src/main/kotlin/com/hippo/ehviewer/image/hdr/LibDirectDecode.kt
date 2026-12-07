@@ -210,6 +210,31 @@ object LibDirectDecode {
         maxEdge: Int = 0,
         knownRoute: StillRoute? = null,
     ): LibDirectResult? = withContext(Dispatchers.IO) {
+        // Fast path: an already soft-decoded JXL SDR page lives in the disk cache
+        // as a plain JPEG. Serving it needs only BitmapFactory — no native decoder
+        // scratch, no 66 MiB F16 buffer, no CPU-heavy pack — so it must NOT queue
+        // behind an interactive software decode on the exclusive gate. A hit here
+        // is unambiguous: gain-map pages are skipped on both the precache and the
+        // decode paths, so nothing but SDR pages is ever written under this key.
+        if (knownRoute == StillRoute.Lib(LibCodec.Jxl) && src is PathSource) {
+            val edge = jxlScreenEdge()
+            val key = JxlDecodeDiskCache.keyFor(src, edge)
+            if (key != null) {
+                JxlDecodeDiskCache.load(key)?.let { cached ->
+                    JxlDecodeDiskCache.bitmapFromCached(cached)?.let { bmp ->
+                        return@withContext LibDirectResult(
+                            bitmap = bmp,
+                            isHdrContent = false,
+                            contentHdrBoost = 1f,
+                            isWideGamutSource = false,
+                            sourceWidth = cached.w,
+                            sourceHeight = cached.h,
+                            sourceBitDepth = 8,
+                        )
+                    }
+                }
+            }
+        }
         // Gate before allocating decoder scratch, packed pixels, and the GPU buffer.
         // adb shell setprop log.tag.ReaderDecode DEBUG; adb logcat -s ReaderDecode:D
         val trace = Log.isLoggable("ReaderDecode", Log.DEBUG)
@@ -1187,13 +1212,17 @@ object LibDirectDecode {
      */
     suspend fun precacheJxlPage(path: Path) = withContext(Dispatchers.IO) {
         if (!Settings.readerLibDirectBitmap.value) return@withContext
-        // Force exclusive (parallel=false): even if the user enabled the heavy
-        // decode pool, background warmup must never decode in parallel with an
-        // interactive page turn on weak TV CPUs.
-        heavyDecodeGate.run(parallel = false) {
+        // Best-effort warmup: never wait behind an interactive page turn. The old
+        // code used exclusive run(), which QUEUED behind a foreground decode —
+        // so a rapid flip could be stuck waiting for a warmup page's soft decode
+        // + JPEG encode to finish first. tryRunExclusive returns immediately when
+        // the gate is busy; the next flip's onNavigation will simply retry this
+        // page. Warmup is an optimization, so skipping it costs nothing but a
+        // cached-miss later, while a blocked page turn is user-visible.
+        heavyDecodeGate.tryRunExclusive {
             val edge = jxlScreenEdge()
-            val key = JxlDecodeDiskCache.keyFor(path, edge) ?: return@run
-            if (JxlDecodeDiskCache.has(key)) return@run
+            val key = JxlDecodeDiskCache.keyFor(path, edge) ?: return@tryRunExclusive
+            if (JxlDecodeDiskCache.has(key)) return@tryRunExclusive
             withStillInput(path) { buffer ->
                 if (!buffer.hasRemaining()) return@withStillInput
                 if (buffer.hasJxlGainMap()) return@withStillInput
