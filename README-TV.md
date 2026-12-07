@@ -49,6 +49,7 @@
 | 35 | **WebDAV 大包提速（>500MB 10 秒一张）** | 用户反馈：纯顺序读、无随机跳，包越大越慢。根因是镜像整包下载与前台翻页读页共用 downloadGate（4 permit），大包镜像长期占满闸门，前台 Range GET 排队。A：新增镜像专用 mirrorGate(2)，镜像下载不再占前台槽；D：中段改 4MB 小块从文件头顺序下载，镜像前沿跟随顺序翻页、热页先落盘。不改解码/内存/画质。`versionCode` 63、`versionName` 1.1.4-tv |
 | 36 | **诊断版 ReadTrace（定位大包慢在哪）** | 1.1.4 实测无改善，用户要求加打开状态记录。确认设置-高级-导出日志会把 crash 目录文件打包：`ReadTrace` 写 `crash/read-trace.log`（append-only、2MB 封顶、线程安全）。埋点：PAGE 单页端到端、RANGE 前台 GET 的等闸门/网络耗时拆分、MIRROR MISS 回退网络、MIRROR_DL 镜像段耗时、DECODE 缓存命中 vs 软解、JXL_WARM 预热软解。无功能优化。`versionCode` 64、`versionName` 1.1.5-tv |
 | 37 | **诊断版日志改到公共目录（adb 可拉）** | 1.1.5 的导出页在电视上打不开、adb 也读不到 `Android/data/<pkg>/`。环境 targetSdk 37 强制分区存储且无存储写权限，故改走 MediaStore：日志写到公共 `Download/localviewer-read-trace.log`（应用写自己 MediaStore 行无需权限），`openOutputStream("wa")` 追加、每 128 行查 SIZE 超 2MB 截断。埋点 tag 不变，主链路零改动。`versionCode` 65、`versionName` 1.1.6-tv |
+| 38 | **JXL 降采样提速测试版（长边 960）** | 用户发来 read-trace 日志：685MB 包 JXL 软解一张中位 10s/最大 16.7s，等解码门 9.4s，而网络仅 271ms、解压几百 ms——真凶是 jxl-rs 全分辨率软解的 TV 弱 CPU 算力。铁证：525x790 小图仅 1.6s。jxl-rs 只能 2 的幂降采样，1920→1280/1600 无效（仍全解再缩），故长边上限 1920→960 触发 1/2 降采样、软解像素量降 4 倍（预估 2-4s/张）。仅改 TV_JXL_MAX_EDGE，前台/预热缓存 key 自动一致。清晰度略降，测试版待实测。`versionCode` 66、`versionName` 1.1.7-tv |
 
 ---
 

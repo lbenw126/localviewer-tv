@@ -1194,10 +1194,17 @@ object LibDirectDecode {
      * Gain-map pages are intentionally sent back (null) to the legacy path so
      * their HDR reconstruction is preserved.
      */
-    /** Long-edge ceiling for TV JXL soft-decode. 4K panels otherwise force a
-     * 3840-wide decode that is far too slow on weak TV CPUs; 1920 keeps text
-     * legible while cutting decoded pixels (and decode time) by ~4x. */
-    private const val TV_JXL_MAX_EDGE = 1920
+    /** Long-edge ceiling for TV JXL soft-decode.
+     *
+     * Measured on the user's TV (read-trace.log, 1.1.6): a 1920-long-edge JXL
+     * page costs 10-17s of pure jxl-rs soft-decode, while a 525x790 page takes
+     * only ~1.6s — decode time tracks pixel count almost linearly on this weak
+     * CPU. jxl-rs can only downsample by powers of two, so a ceiling of 960
+     * triggers its 1/2 downsample (~1/4 the pixels), cutting soft-decode to an
+     * estimated 2-4s. A middle value like 1280/1600 would NOT help: jxl-rs still
+     * fully decodes 1920 first and only box-scales afterwards. 960 is the first
+     * ceiling that crosses a power-of-two step. */
+    private const val TV_JXL_MAX_EDGE = 960
 
     /** Decode edge shared by the interactive path and the background precacher
      * so both compute the identical disk-cache key. */
