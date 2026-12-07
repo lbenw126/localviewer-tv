@@ -57,7 +57,10 @@ import moe.tarsin.kt.install
 import okio.Path
 
 /** How many opening pages the one-shot batch warmup pre-decodes to disk. */
-const val OPENING_WARMUP_PAGES = 16
+const val OPENING_WARMUP_PAGES = 40
+
+/** How many pages ahead of the read position the rolling warmup keeps cached. */
+const val ROLLING_WARMUP_PAGES = 30
 
 /**
  * Stream-open a remote archive via [ArchiveByteSource] + libarchive seek/read.
@@ -244,6 +247,10 @@ suspend inline fun <T> useStreamArchivePageLoader(
             // it never steals CPU/heap from an interactive page turn.
             val initialWarmupJob = AtomicReference<Job?>(null)
             val initialWarmupScheduled = AtomicBoolean(false)
+            // Continuous rolling warmup: follows the reading position and keeps a
+            // window of upcoming JXL pages soft-decoded to disk. Independent of
+            // warmupJobs (cancelled on every flip) so it survives navigation.
+            val rollingWarmupJob = AtomicReference<Job?>(null)
             // Live read-window snapshot so the one-shot opening warmup can retire
             // pages the reader has already flipped past instead of burning CPU/IO.
             val warmupWindowPages = AtomicReference<Set<Int>>(emptySet())
@@ -413,6 +420,10 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         // heavy-decode gate, so a foreground turn is never blocked
                         // for more than one page and no extra heap is retained.
                         scheduleOpeningWarmup()
+                        // Continuous rolling warmup: unlike the one-shot opening batch,
+                        // this follows every navigation and keeps upcoming pages cached,
+                        // so a long sequential read never drops back to cold decodes.
+                        scheduleRollingWarmup(demand)
                     }
 
                     /**
@@ -433,11 +444,23 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         val job = scope.launch(Dispatchers.IO) {
                             for (index in 0 until count) {
                                 ensureActive()
-                                // Stop pre-warming pages the reader has already
-                                // left behind. A fast flip past the opening pages
-                                // must not keep this batch burning CPU/IO for a
-                                // window nobody will look at — cancel it instead.
-                                if (index !in demandSourcePagesSnapshot()) break
+                                // Follow the live read window instead of aborting the
+                                // whole batch on the first flip. The old `index !in
+                                // window -> break` meant a single page turn killed all
+                                // remaining warmup, so a fast sequential flip kept
+                                // landing on cold (un-cached) pages — the faster you
+                                // flipped, the less got pre-decoded. Now:
+                                //  - pages already passed are skipped (not re-warmed),
+                                //  - pages still ahead keep getting pushed to disk,
+                                //  - only when the reader has moved past the entire
+                                //    batch do we stop (later pages are covered by the
+                                //    demand-driven prefetch/scheduleWarmup path).
+                                val window = demandSourcePagesSnapshot()
+                                if (window.isNotEmpty()) {
+                                    val windowStart = window.min()
+                                    if (windowStart >= count) break
+                                    if (index < windowStart) continue
+                                }
                                 val ext = getExtension(index)
                                 if (!ext.equals("jxl", ignoreCase = true)) continue
                                 val primary = extractToCache(index) ?: continue
@@ -452,6 +475,46 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         initialWarmupJob.getAndSet(job)?.cancel()
                     }
 
+                    /**
+                     * Continuous rolling warmup of upcoming JXL pages.
+                     *
+                     * The opening batch covers only the first [OPENING_WARMUP_PAGES];
+                     * after that, acquisition is driven by the small demand window
+                     * (decodeAhead / sourceAhead), so a long sequential flip can still
+                     * land on cold pages. This schedules a low-priority job that walks
+                     * ahead of the current anchor in the reading direction and
+                     * soft-decodes each JXL page into the disk cache. It is re-armed
+                     * on every [onNavigation] and cancelled on exit / reconnect;
+                     * already-cached pages are skipped cheaply by [LibDirectDecode.precacheJxlPage],
+                     * so re-arming never redoes work. Each page yields and uses the
+                     * best-effort decode gate, so a foreground flip is never blocked.
+                     */
+                    private fun scheduleRollingWarmup(demand: ReaderDemand) {
+                        if (!Settings.readerLibDirectBitmap.value) return
+                        val visibleEnd = demand.navigation.visiblePages.last
+                        val visibleStart = demand.navigation.visiblePages.first
+                        val ahead: IntProgression = when (demand.direction) {
+                            ReadingDirection.Forward ->
+                                (visibleEnd + 1)..minOf(size - 1, visibleEnd + ROLLING_WARMUP_PAGES)
+                            ReadingDirection.Backward ->
+                                (visibleStart - 1) downTo maxOf(0, visibleStart - ROLLING_WARMUP_PAGES)
+                        }
+                        if (ahead.isEmpty()) return
+                        val job = scope.launch(Dispatchers.IO) {
+                            for (index in ahead) {
+                                ensureActive()
+                                if (!getExtension(index).equals("jxl", ignoreCase = true)) continue
+                                val primary = extractToCache(index) ?: continue
+                                runCatching { LibDirectDecode.precacheJxlPage(primary) }
+                                    .onFailure { logcat("RollingWarmup", it) }
+                                // Stay responsive: yield between pages and let a
+                                // foreground turn take the decode gate first.
+                                yield()
+                            }
+                        }
+                        rollingWarmupJob.getAndSet(job)?.cancel()
+                    }
+
                     /** Live read-window snapshot used to retire stale warmup work. */
                     fun demandSourcePagesSnapshot(): Set<Int> = warmupWindowPages.get()
 
@@ -463,6 +526,8 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         // re-predecodes over the freshly reconnected source.
                         initialWarmupJob.getAndSet(null)?.cancel()
                         initialWarmupScheduled.set(false)
+                        // Re-arm rolling warmup over the reconnected source too.
+                        rollingWarmupJob.getAndSet(null)?.cancel()
                         super.onForeground()
                         (source as? SmbArchiveByteSource)?.requestReconnect()
                     }
@@ -506,6 +571,7 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         extractJobs.cancelAll()
                         warmupJobs.cancelAll()
                         initialWarmupJob.getAndSet(null)?.cancel()
+                        rollingWarmupJob.getAndSet(null)?.cancel()
                         readyWaiters.clear()
                         // Prefer pagePaths (memory only — close runs on main via Compose dispose).
                         // Disk readdir for "all pages present" is deferred to IO so StrictMode
@@ -753,11 +819,13 @@ suspend inline fun <T> useStreamArchivePageLoader(
                 warmupJobs.cancelAll()
                 val openingWarmupJob = initialWarmupJob.getAndSet(null)
                 openingWarmupJob?.cancel()
+                val rollingJob = rollingWarmupJob.getAndSet(null)
+                rollingJob?.cancel()
                 indexJob?.cancel()
                 // Unblock SMB/WebDAV reads before waiting, even when this scope was preempted.
                 runCatching { source.close() }
                 withContext(NonCancellable) {
-                    (jobs + listOfNotNull(indexJob, openingWarmupJob)).joinAll()
+                    (jobs + listOfNotNull(indexJob, openingWarmupJob, rollingJob)).joinAll()
                 }
             }
         }
