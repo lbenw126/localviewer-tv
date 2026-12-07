@@ -32,6 +32,14 @@ import java.util.Locale
  * keep newest tail), thread-safe append, and no throwing into the hot path.
  */
 object ReadTrace {
+    /**
+     * Master switch. Off by default in production builds: all e() calls become
+     * no-ops (no MediaStore query, no file create, no write) so diagnosis costs
+     * nothing on the user's TV. Flip to true + rebuild to record a trace again —
+     * all instrumentation call sites stay in place for that purpose.
+     */
+    private const val ENABLED = false
+
     private const val FILE_NAME = "localviewer-read-trace.log"
     private const val MAX_BYTES = 2L * 1024 * 1024
     private val lock = Any()
@@ -93,6 +101,7 @@ object ReadTrace {
 
     /** Append one line: `000123 +12345ms [tag] message`. Never throws. */
     fun e(tag: String, message: String) {
+        if (!ENABLED) return
         val uri = target() ?: return
         val n: Long
         val t: Long

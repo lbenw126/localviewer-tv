@@ -81,11 +81,11 @@ android {
         applicationId = "moe.tarsin.localviewer"
         // Android 9 TV build: keep an explicit, in-app visible version so users can
         // tell which TV edition is installed (the filename alone is not enough).
-        versionCode = 70
+        versionCode = 71
         versionName = if (snapshot) {
-            "1.3.0-tv"
+            "1.3.1-tv"
         } else {
-            "1.3.0-tv"
+            "1.3.1-tv"
         }
         buildConfigField("boolean", "SNAPSHOT", "$snapshot")
         buildConfigField("boolean", "JXL_ENCODER_ENABLED", "$jxlEncoderEnabled")
