@@ -51,6 +51,7 @@ import com.hippo.ehviewer.jni.packReaderSdrAnimation
 import com.hippo.ehviewer.jni.releaseNativeReaderPixels
 import com.hippo.ehviewer.util.FileUtils
 import com.hippo.ehviewer.util.HdrDisplayInfo
+import com.hippo.ehviewer.util.ReadTrace
 import java.io.File
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
@@ -222,6 +223,7 @@ object LibDirectDecode {
             if (key != null) {
                 JxlDecodeDiskCache.load(key)?.let { cached ->
                     JxlDecodeDiskCache.bitmapFromCached(cached)?.let { bmp ->
+                        ReadTrace.e("DECODE", "JXL CACHE-HIT key=${key.take(8)} ${cached.w}x${cached.h}")
                         return@withContext LibDirectResult(
                             bitmap = bmp,
                             isHdrContent = false,
@@ -238,10 +240,17 @@ object LibDirectDecode {
         // Gate before allocating decoder scratch, packed pixels, and the GPU buffer.
         // adb shell setprop log.tag.ReaderDecode DEBUG; adb logcat -s ReaderDecode:D
         val trace = Log.isLoggable("ReaderDecode", Log.DEBUG)
-        val waiting = if (trace) SystemClock.elapsedRealtime() else 0L
+        val waiting = SystemClock.elapsedRealtime()
         withHeavyDecode {
-            if (trace) Log.d("ReaderDecode", "native gate wait=${SystemClock.elapsedRealtime() - waiting}ms")
-            decodeUnlocked(src, fileNameHint, maxEdge, knownRoute)
+            val gateWait = SystemClock.elapsedRealtime() - waiting
+            if (trace) Log.d("ReaderDecode", "native gate wait=$gateWait" + "ms")
+            val decodeStart = SystemClock.elapsedRealtime()
+            val result = decodeUnlocked(src, fileNameHint, maxEdge, knownRoute)
+            ReadTrace.e(
+                "DECODE",
+                "route=$knownRoute file=${com.hippo.ehviewer.util.PrivacyLog.file(fileNameHint)} gate=${gateWait}ms decode=${SystemClock.elapsedRealtime() - decodeStart}ms",
+            )
+            result
         }
     }
 
@@ -1229,12 +1238,14 @@ object LibDirectDecode {
                 val bytes = buffer.heapBytesForConvert()
                 if (bytes.isEmpty()) return@withStillInput
                 val info = IntArray(2)
+                val decodeStart = ReadTrace.now()
                 val bgra = try {
                     decodeJxlToArgb8(bytes, edge, info) ?: return@withStillInput
                 } catch (e: Throwable) {
                     Log.w("JxlPrecache", "decode failed", e)
                     return@withStillInput
                 }
+                val decodeMs = ReadTrace.now() - decodeStart
                 val w = info[0]
                 val h = info[1]
                 if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return@withStillInput
@@ -1242,6 +1253,7 @@ object LibDirectDecode {
                 // Synchronous save: guarantee the file is on disk before we free
                 // the gate slot, so a flip landing right after cannot race us.
                 JxlDecodeDiskCache.save(key, bgra, w, h)
+                ReadTrace.e("JXL_WARM", "key=${key.take(8)} ${w}x${h} edge=$edge decode=${decodeMs}ms save=${ReadTrace.now() - decodeStart - decodeMs}ms")
                 Unit
             }
         }

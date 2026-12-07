@@ -15,6 +15,7 @@ import com.hippo.ehviewer.library.ZipMemberCover
 import com.hippo.ehviewer.library.ZipMemberTooLargeException
 import com.hippo.ehviewer.library.isImageFileName
 import com.hippo.ehviewer.library.naturalCompare
+import com.hippo.ehviewer.util.ReadTrace
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.engine.okhttp.OkHttp
@@ -1374,8 +1375,11 @@ object WebDavClient {
         len: Int,
         sticky: Boolean = false,
     ): Int = withIOContext {
+        val gateStart = ReadTrace.now()
         downloadGate().withPermit {
-            withTransportRetry(sticky) {
+            val gateWait = ReadTrace.now() - gateStart
+            val netStart = ReadTrace.now()
+            val fetched = withTransportRetry(sticky) {
                 val url = absoluteUrl(source, relativeFilePath)
                 val auth = basicAuthHeader(source.username, password)
                 val end = fileOffset + len - 1
@@ -1433,6 +1437,11 @@ object WebDavClient {
                     }
                 }
             }
+            ReadTrace.e(
+                "RANGE",
+                "off=$fileOffset len=$len gate=${gateWait}ms net=${ReadTrace.now() - netStart}ms got=$fetched",
+            )
+            fetched
         }
     }
 

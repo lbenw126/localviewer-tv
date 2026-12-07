@@ -1,6 +1,7 @@
 package com.hippo.ehviewer.library
 
 import com.ehviewer.core.util.logcat
+import com.hippo.ehviewer.util.ReadTrace
 import com.hippo.ehviewer.webdav.WebDavMirrorCache
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -56,11 +57,15 @@ class MirroredArchiveByteSource(
 
         // 2) Anything not yet mirrored → remote Range GET (never blocks on download).
         if (total < toRead) {
+            val miss = toRead - total
+            val remoteStart = ReadTrace.now()
             val remote = try {
-                inner.readAt(offset + total, buf, off + total, toRead - total)
+                inner.readAt(offset + total, buf, off + total, miss)
             } catch (e: IOException) {
                 if (closed.get()) -1 else throw e
             }
+            // A mirror miss that had to hit the network is the slow path — log it.
+            ReadTrace.e("MIRROR", "MISS off=$offset miss=${miss}B local=${total}B netMs=${ReadTrace.now() - remoteStart} remote=$remote")
             if (remote > 0) total += remote
             else if (total == 0 && remote < 0) return -1
         }

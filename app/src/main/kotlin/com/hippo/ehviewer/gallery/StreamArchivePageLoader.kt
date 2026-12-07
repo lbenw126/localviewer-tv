@@ -32,11 +32,13 @@ import com.hippo.ehviewer.library.ArchiveStreamBridge
 import com.hippo.ehviewer.library.ArchiveStreamPageCache
 import com.hippo.ehviewer.smb.SmbArchiveByteSource
 import com.hippo.ehviewer.util.FileUtils
+import com.hippo.ehviewer.util.ReadTrace
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -777,13 +779,18 @@ suspend inline fun <T> useStreamArchivePageLoader(
                         }
                         ensureActive()
                         if (isPageCached(index)) return cachedPath()
+                        val reqStart = ReadTrace.now()
+                        val waitedForLock = AtomicLong(0L)
                         return extractMutex.withLock {
+                            waitedForLock.set(ReadTrace.now() - reqStart)
                             ensureActive()
                             if (isPageCached(index)) return@withLock cachedPath()
                             val ext = getExtension(index).ifBlank { return@withLock null }
+                            val extractStart = ReadTrace.now()
                             val buffer = bridge.checkedNative {
                                 extractToByteBuffer(index)
                             } ?: return@withLock null
+                            val extractMs = ReadTrace.now() - extractStart
                             try {
                                 // Reader exit may cancel while native extract was finishing —
                                 // do not publish a buffer we no longer own the session for.
@@ -791,6 +798,10 @@ suspend inline fun <T> useStreamArchivePageLoader(
                                 check(buffer.isDirect)
                                 val written = ArchiveStreamPageCache.writePage(cacheKey, index, ext, buffer)
                                 pagePaths[index] = written
+                                ReadTrace.e(
+                                    "PAGE",
+                                    "idx=$index ext=$ext waitLock=${waitedForLock.get()}ms extract=${extractMs}ms total=${ReadTrace.now() - reqStart}ms",
+                                )
                                 // Promote to offline-capable as soon as every page is mapped
                                 // (don't wait for close — close often only saw a subset in pagePaths).
                                 markCompleteIfReady()

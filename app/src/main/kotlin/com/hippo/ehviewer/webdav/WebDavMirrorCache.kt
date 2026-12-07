@@ -5,6 +5,7 @@ import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.library.RemoteFileStat
 import com.hippo.ehviewer.library.RemoteRangeNotSupportedException
+import com.hippo.ehviewer.util.ReadTrace
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
@@ -164,13 +165,16 @@ object WebDavMirrorCache {
         private val closed = AtomicBoolean(false)
         private var job: Job? = null
         private val fileLock = Any()
+        private val mirrorBegun = ReadTrace.now()
 
         init {
             file.parentFile?.mkdirs()
             if (file.isFile && file.length() == size && size > 0L) {
                 ranges.add(0L to size)
                 complete.set(true)
+                ReadTrace.e("MIRROR", "REUSE local complete size=$size")
             } else {
+                ReadTrace.e("MIRROR", "START size=$size key=${key.take(8)}")
                 // Partial mirror from a previous session: ranges aren't persisted, so we
                 // can't know which bytes are valid after a segmented/parallel write. Start
                 // over — the key already encodes size+mtime, so a rewritten remote gets a
@@ -204,6 +208,8 @@ object WebDavMirrorCache {
 
         private suspend fun downloadRange(start: Long, endExclusive: Long) {
             val last = endExclusive - 1L
+            val begun = ReadTrace.now()
+            ReadTrace.e("MIRROR_DL", "begin $start-$endExclusive (${(endExclusive - start) / 1024}K)")
             WebDavClient.downloadMirroredRange(
                 source = source,
                 password = password,
@@ -214,6 +220,7 @@ object WebDavMirrorCache {
                 onWritten = { written -> markRange(start, written + 1L) },
             )
             markRange(start, endExclusive)
+            ReadTrace.e("MIRROR_DL", "done  $start-$endExclusive ms=${ReadTrace.now() - begun}")
         }
 
         private fun start() {
@@ -245,6 +252,7 @@ object WebDavMirrorCache {
                         markRange(0L, size)
                     }
                     complete.set(true)
+                    ReadTrace.e("MIRROR", "ALL complete size=$size ms=${ReadTrace.now() - mirrorBegun}")
                     if (!closed.get()) trim()
                 } catch (e: CancellationException) {
                     // reader closed / app stopped — leave partial ranges for next session
