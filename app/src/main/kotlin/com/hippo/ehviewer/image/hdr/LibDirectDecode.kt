@@ -211,32 +211,6 @@ object LibDirectDecode {
         maxEdge: Int = 0,
         knownRoute: StillRoute? = null,
     ): LibDirectResult? = withContext(Dispatchers.IO) {
-        // Fast path: an already soft-decoded JXL SDR page lives in the disk cache
-        // as a plain JPEG. Serving it needs only BitmapFactory — no native decoder
-        // scratch, no 66 MiB F16 buffer, no CPU-heavy pack — so it must NOT queue
-        // behind an interactive software decode on the exclusive gate. A hit here
-        // is unambiguous: gain-map pages are skipped on both the precache and the
-        // decode paths, so nothing but SDR pages is ever written under this key.
-        if (knownRoute == StillRoute.Lib(LibCodec.Jxl) && src is PathSource) {
-            val edge = jxlScreenEdge()
-            val key = JxlDecodeDiskCache.keyFor(src, edge)
-            if (key != null) {
-                JxlDecodeDiskCache.load(key)?.let { cached ->
-                    JxlDecodeDiskCache.bitmapFromCached(cached)?.let { bmp ->
-                        ReadTrace.e("DECODE", "JXL CACHE-HIT key=${key.take(8)} ${cached.w}x${cached.h}")
-                        return@withContext LibDirectResult(
-                            bitmap = bmp,
-                            isHdrContent = false,
-                            contentHdrBoost = 1f,
-                            isWideGamutSource = false,
-                            sourceWidth = cached.w,
-                            sourceHeight = cached.h,
-                            sourceBitDepth = 8,
-                        )
-                    }
-                }
-            }
-        }
         // Gate before allocating decoder scratch, packed pixels, and the GPU buffer.
         // adb shell setprop log.tag.ReaderDecode DEBUG; adb logcat -s ReaderDecode:D
         val trace = Log.isLoggable("ReaderDecode", Log.DEBUG)
@@ -1208,88 +1182,15 @@ object LibDirectDecode {
      * for the same cost. */
     private const val TV_JXL_MAX_EDGE = 1920
 
-    /** Decode edge shared by the interactive path and the background precacher
-     * so both compute the identical disk-cache key. */
+    /** Long edge used for the interactive JXL soft-decode (capped by TV_JXL_MAX_EDGE). */
     private fun jxlScreenEdge(): Int {
         val metrics = appCtx.resources.displayMetrics
         return maxOf(metrics.widthPixels, metrics.heightPixels)
             .coerceAtLeast(1).coerceAtMost(TV_JXL_MAX_EDGE)
     }
 
-    /**
-     * Background warmup: soft-decode a JXL page to BGRA bytes and persist to the
-     * disk cache, WITHOUT building a Bitmap (no Java heap for the pixel int[]).
-     * Called for prefetched pages after they land on disk so a subsequent flip
-     * hits the cache instead of paying the software decode on the interactive
-     * path. Uses the same [withHeavyDecode] gate as interactive decode, so it
-     * never runs a second decode in parallel and steals CPU from page turns;
-     * warmup jobs are cancelled by the loader when the reader navigates away.
-     *
-     * Only applies under lib-direct mode; gain-map pages are skipped (they need
-     * the legacy HDR path), as are pages already in the cache.
-     */
-    suspend fun precacheJxlPage(path: Path) = withContext(Dispatchers.IO) {
-        if (!Settings.readerLibDirectBitmap.value) return@withContext
-        // Best-effort warmup: never wait behind an interactive page turn. The old
-        // code used exclusive run(), which QUEUED behind a foreground decode —
-        // so a rapid flip could be stuck waiting for a warmup page's soft decode
-        // + JPEG encode to finish first. tryRunExclusive returns immediately when
-        // the gate is busy; the next flip's onNavigation will simply retry this
-        // page. Warmup is an optimization, so skipping it costs nothing but a
-        // cached-miss later, while a blocked page turn is user-visible.
-        heavyDecodeGate.tryRunExclusive {
-            val edge = jxlScreenEdge()
-            val key = JxlDecodeDiskCache.keyFor(path, edge) ?: return@tryRunExclusive
-            if (JxlDecodeDiskCache.has(key)) return@tryRunExclusive
-            withStillInput(path) { buffer ->
-                if (!buffer.hasRemaining()) return@withStillInput
-                if (buffer.hasJxlGainMap()) return@withStillInput
-                val bytes = buffer.heapBytesForConvert()
-                if (bytes.isEmpty()) return@withStillInput
-                val info = IntArray(2)
-                val decodeStart = ReadTrace.now()
-                val bgra = try {
-                    decodeJxlToArgb8(bytes, edge, info) ?: return@withStillInput
-                } catch (e: Throwable) {
-                    Log.w("JxlPrecache", "decode failed", e)
-                    return@withStillInput
-                }
-                val decodeMs = ReadTrace.now() - decodeStart
-                val w = info[0]
-                val h = info[1]
-                if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return@withStillInput
-                if (bgra.size < w.toLong() * h * 4L) return@withStillInput
-                // Synchronous save: guarantee the file is on disk before we free
-                // the gate slot, so a flip landing right after cannot race us.
-                JxlDecodeDiskCache.save(key, bgra, w, h)
-                ReadTrace.e("JXL_WARM", "key=${key.take(8)} ${w}x${h} edge=$edge decode=${decodeMs}ms save=${ReadTrace.now() - decodeStart - decodeMs}ms")
-                Unit
-            }
-        }
-    }
-
     private fun decodeJxlSdrBitmap(src: ImageSource): LibDirectResult? {
-        // Resolve the decode edge before touching the source so the cache key
-        // matches what we would have decoded. Cap by TV_JXL_MAX_EDGE.
         val screenEdge = jxlScreenEdge()
-
-        val cacheKey = JxlDecodeDiskCache.keyFor(src, screenEdge)
-        if (cacheKey != null) {
-            JxlDecodeDiskCache.load(cacheKey)?.let { cached ->
-                JxlDecodeDiskCache.bitmapFromCached(cached)?.let { bmp ->
-                    return LibDirectResult(
-                        bitmap = bmp,
-                        isHdrContent = false,
-                        contentHdrBoost = 1f,
-                        isWideGamutSource = false,
-                        sourceWidth = cached.w,
-                        sourceHeight = cached.h,
-                        sourceBitDepth = 8,
-                    )
-                }
-            }
-        }
-
         return withStillInput(src) { buffer ->
             if (!buffer.hasRemaining()) return@withStillInput null
             // Gain map needs the old convert path; don't flatten it to plain SDR here.
@@ -1307,12 +1208,7 @@ object LibDirectDecode {
             val h = info[1]
             if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return@withStillInput null
             if (bgra.size < w.toLong() * h * 4L) return@withStillInput null
-            val result = cachedBitmapResult(bgra, w, h) ?: return@withStillInput null
-            // Persist the just-built bitmap off the critical path so a revisit
-            // skips the soft decode. Reuse this bitmap for JPEG encode instead of
-            // rebuilding BGRA -> int[] on the writer thread (saves TV heap peak).
-            if (cacheKey != null) JxlDecodeDiskCache.saveBitmapAsync(cacheKey, result.bitmap)
-            result
+            cachedBitmapResult(bgra, w, h)
         }
     }
 

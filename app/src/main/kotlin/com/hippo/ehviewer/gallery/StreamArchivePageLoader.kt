@@ -65,11 +65,9 @@ const val OPENING_WARMUP_PAGES = 40
 const val ROLLING_WARMUP_PAGES = 30
 
 /**
- * Master switch for background JXL warmup (opening batch / rolling / per-page).
- * read-trace showed each warmup soft-decode holds the exclusive heavy-decode gate
- * for ~9s, starving foreground turns (gate wait 7-20s) even when the target page
- * was already cache-resident. Turning warmup off lets a foreground page own the
- * gate: cold pages still soft-decode once on demand, then hit the JPEG disk cache.
+ * Background JXL warmup is permanently disabled: the decode-result disk cache it
+ * fed was removed in 1.3.0. The scheduling hooks remain as no-ops for wiring
+ * compatibility; JXL pages are soft-decoded on demand at full screen resolution.
  */
 const val JXL_WARMUP_ENABLED = false
 
@@ -342,12 +340,10 @@ suspend inline fun <T> useStreamArchivePageLoader(
 
                     /**
                      * In lib-direct mode JXL pages are soft-decoded straight to a Bitmap.
-                     * Keeping them only in RAM defeats both the decode-result disk cache
-                     * and the background precache: a RAM page has no stable source path,
-                     * so JxlDecodeDiskCache.keyFor() returns null. Route JXL pages through
-                     * the on-disk page cache instead so pre-decoded pages are reusable
-                     * across flips. This trades a little disk (within the existing quota)
-                     * for far less CPU work and LESS RAM (no JXL bytes held in ramPages).
+                     * Route them through the on-disk page cache so their (large) encoded
+                     * bytes are not held in ramPages — this keeps TV heap low. The decode
+                     * itself is on demand at full screen resolution; no decode-result
+                     * cache is involved.
                      */
                     private fun jxlNeedsDisk(index: Int): Boolean =
                         Settings.readerLibDirectBitmap.value &&
@@ -438,97 +434,16 @@ suspend inline fun <T> useStreamArchivePageLoader(
                     }
 
                     /**
-                     * Pre-decode the opening pages into the JPEG disk cache, once,
-                     * right after the reader plan is first established. The job is
-                     * deliberately independent of [warmupJobs] (whose entries are
-                     * cancelled on every flip when they leave the read window):
-                     * a sequential reader must not lose its head start. Pages are
-                     * extracted + decoded one at a time with a yield in between,
-                     * and every decode goes through the exclusive heavy-decode
-                     * gate, so an interactive turn is never starved of CPU/heap.
+                     * JXL pages are now soft-decoded on demand at full screen resolution;
+                     * the decode-result disk cache and its background warmup were removed.
+                     * These scheduling hooks are kept as no-ops so the reader wiring stays intact.
                      */
-                    private fun scheduleOpeningWarmup() {
-                        if (!JXL_WARMUP_ENABLED) return
-                        if (!Settings.readerLibDirectBitmap.value) return
-                        if (!initialWarmupScheduled.compareAndSet(false, true)) return
-                        val count = minOf(size, OPENING_WARMUP_PAGES)
-                        if (count <= 0) return
-                        val job = scope.launch(Dispatchers.IO) {
-                            for (index in 0 until count) {
-                                ensureActive()
-                                // Follow the live read window instead of aborting the
-                                // whole batch on the first flip. The old `index !in
-                                // window -> break` meant a single page turn killed all
-                                // remaining warmup, so a fast sequential flip kept
-                                // landing on cold (un-cached) pages — the faster you
-                                // flipped, the less got pre-decoded. Now:
-                                //  - pages already passed are skipped (not re-warmed),
-                                //  - pages still ahead keep getting pushed to disk,
-                                //  - only when the reader has moved past the entire
-                                //    batch do we stop (later pages are covered by the
-                                //    demand-driven prefetch/scheduleWarmup path).
-                                val window = demandSourcePagesSnapshot()
-                                if (window.isNotEmpty()) {
-                                    val windowStart = window.min()
-                                    if (windowStart >= count) break
-                                    if (index < windowStart) continue
-                                }
-                                val ext = getExtension(index)
-                                if (!ext.equals("jxl", ignoreCase = true)) continue
-                                val primary = extractToCache(index) ?: continue
-                                runCatching { LibDirectDecode.precacheJxlPage(primary) }
-                                    .onFailure { logcat("OpeningWarmup", it) }
-                                // Let a foreground page turn acquire the decode
-                                // gate between pages instead of waiting for the
-                                // whole batch; also keeps disk I/O interactive.
-                                yield()
-                            }
-                        }
-                        initialWarmupJob.getAndSet(job)?.cancel()
-                    }
+                    private fun scheduleOpeningWarmup() = Unit
 
-                    /**
-                     * Continuous rolling warmup of upcoming JXL pages.
-                     *
-                     * The opening batch covers only the first [OPENING_WARMUP_PAGES];
-                     * after that, acquisition is driven by the small demand window
-                     * (decodeAhead / sourceAhead), so a long sequential flip can still
-                     * land on cold pages. This schedules a low-priority job that walks
-                     * ahead of the current anchor in the reading direction and
-                     * soft-decodes each JXL page into the disk cache. It is re-armed
-                     * on every [onNavigation] and cancelled on exit / reconnect;
-                     * already-cached pages are skipped cheaply by [LibDirectDecode.precacheJxlPage],
-                     * so re-arming never redoes work. Each page yields and uses the
-                     * best-effort decode gate, so a foreground flip is never blocked.
-                     */
-                    private fun scheduleRollingWarmup(demand: ReaderDemand) {
-                        if (!JXL_WARMUP_ENABLED) return
-                        if (!Settings.readerLibDirectBitmap.value) return
-                        val visibleEnd = demand.navigation.visiblePages.last
-                        val visibleStart = demand.navigation.visiblePages.first
-                        val ahead: IntProgression = when (demand.direction) {
-                            ReadingDirection.Forward ->
-                                (visibleEnd + 1)..minOf(size - 1, visibleEnd + ROLLING_WARMUP_PAGES)
-                            ReadingDirection.Backward ->
-                                (visibleStart - 1) downTo maxOf(0, visibleStart - ROLLING_WARMUP_PAGES)
-                        }
-                        if (ahead.isEmpty()) return
-                        val job = scope.launch(Dispatchers.IO) {
-                            for (index in ahead) {
-                                ensureActive()
-                                if (!getExtension(index).equals("jxl", ignoreCase = true)) continue
-                                val primary = extractToCache(index) ?: continue
-                                runCatching { LibDirectDecode.precacheJxlPage(primary) }
-                                    .onFailure { logcat("RollingWarmup", it) }
-                                // Stay responsive: yield between pages and let a
-                                // foreground turn take the decode gate first.
-                                yield()
-                            }
-                        }
-                        rollingWarmupJob.getAndSet(job)?.cancel()
-                    }
+                    /** No-op: see [scheduleOpeningWarmup]. */
+                    private fun scheduleRollingWarmup(demand: ReaderDemand) = Unit
 
-                    /** Live read-window snapshot used to retire stale warmup work. */
+                    /** Live read-window snapshot (retained for reader wiring). */
                     fun demandSourcePagesSnapshot(): Set<Int> = warmupWindowPages.get()
 
                     override fun onForeground() {
@@ -546,36 +461,10 @@ suspend inline fun <T> useStreamArchivePageLoader(
                     }
 
                     /**
-                     * Schedule a background JXL → Coil-ready convert right after
-                     * the page bytes land on disk. Purely an optimization: the
-                     * reader's own decode still works if this is cancelled/fails.
-                     * Non-JXL pages need no convert. Runs on IO, single-flight per
-                     * index, and shares HdrConvertCache's global slot so native
-                     * convert concurrency never exceeds the interactive path.
+                     * No-op: background JXL warmup / pre-decode disk cache were removed.
+                     * JXL pages are soft-decoded on demand at full screen resolution.
                      */
-                    private fun scheduleWarmup(index: Int, primary: Path) {
-                        if (!JXL_WARMUP_ENABLED) return
-                        if (!getExtension(index).equals("jxl", ignoreCase = true)) return
-                        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                            if (Settings.readerLibDirectBitmap.value) {
-                                // TV lib-direct mode: pre-soft-decode the JXL to BGRA
-                                // bytes and persist them, so the interactive flip hits
-                                // the disk cache instead of paying the CPU-heavy decode.
-                                // No Bitmap is built, so TV heap is unchanged; the shared
-                                // heavy-decode gate keeps this off the page-turn's CPU.
-                                runCatching { LibDirectDecode.precacheJxlPage(primary) }
-                                    .onFailure { logcat("JxlPrecache", it) }
-                            } else {
-                                // Legacy Coil mode: convert to a Coil-ready JPEG sibling.
-                                // With lib-direct off, resolvePagePath() prefers that sibling.
-                                val hint = "page.jxl"
-                                val persistTo = if (Settings.disableReaderNetworkCache.value) primary else null
-                                runCatching { HdrConvertCache.warmupArchivePage(primary, hint, persistTo) }
-                                    .onFailure { logcat("JxlWarmup", it) }
-                            }
-                        }
-                        if (warmupJobs.register(index, job)) job.start() else job.cancel()
-                    }
+                    private fun scheduleWarmup(index: Int, primary: Path) = Unit
 
                     override fun close() {
                         // Drop in-flight extracts so ArchiveAccess can hand off (exit / prev-next).
