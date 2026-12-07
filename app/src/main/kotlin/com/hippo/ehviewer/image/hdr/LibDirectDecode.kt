@@ -1196,15 +1196,17 @@ object LibDirectDecode {
      */
     /** Long-edge ceiling for TV JXL soft-decode.
      *
-     * Measured on the user's TV (read-trace.log, 1.1.6): a 1920-long-edge JXL
-     * page costs 10-17s of pure jxl-rs soft-decode, while a 525x790 page takes
-     * only ~1.6s — decode time tracks pixel count almost linearly on this weak
-     * CPU. jxl-rs can only downsample by powers of two, so a ceiling of 960
-     * triggers its 1/2 downsample (~1/4 the pixels), cutting soft-decode to an
-     * estimated 2-4s. A middle value like 1280/1600 would NOT help: jxl-rs still
-     * fully decodes 1920 first and only box-scales afterwards. 960 is the first
-     * ceiling that crosses a power-of-two step. */
-    private const val TV_JXL_MAX_EDGE = 960
+     * History: 960 was chosen in 1.1.7 because the bundled Rust lib was being
+     * built by cargo in debug profile — a 1920-long-edge JXL page cost 10-17s
+     * of jxl-rs soft-decode (read-trace.log, 1.1.6), and 960 forced a 1/2
+     * power-of-two downsample (~1/4 the pixels). 1.1.9 fixed the root cause:
+     * corrosion now builds the Rust lib with the release profile, dropping a
+     * page from ~10s to ~0.35s (read-trace.log, 1.1.9). With that headroom we
+     * decode at the full physical screen long edge for a sharp 1080p image.
+     * jxl-rs can only downsample by powers of two, so ANY ceiling above 960
+     * collapses to a full 1920 decode + box-scale — 1920 gives the best quality
+     * for the same cost. */
+    private const val TV_JXL_MAX_EDGE = 1920
 
     /** Decode edge shared by the interactive path and the background precacher
      * so both compute the identical disk-cache key. */
