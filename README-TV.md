@@ -50,6 +50,7 @@
 | 36 | **诊断版 ReadTrace（定位大包慢在哪）** | 1.1.4 实测无改善，用户要求加打开状态记录。确认设置-高级-导出日志会把 crash 目录文件打包：`ReadTrace` 写 `crash/read-trace.log`（append-only、2MB 封顶、线程安全）。埋点：PAGE 单页端到端、RANGE 前台 GET 的等闸门/网络耗时拆分、MIRROR MISS 回退网络、MIRROR_DL 镜像段耗时、DECODE 缓存命中 vs 软解、JXL_WARM 预热软解。无功能优化。`versionCode` 64、`versionName` 1.1.5-tv |
 | 37 | **诊断版日志改到公共目录（adb 可拉）** | 1.1.5 的导出页在电视上打不开、adb 也读不到 `Android/data/<pkg>/`。环境 targetSdk 37 强制分区存储且无存储写权限，故改走 MediaStore：日志写到公共 `Download/localviewer-read-trace.log`（应用写自己 MediaStore 行无需权限），`openOutputStream("wa")` 追加、每 128 行查 SIZE 超 2MB 截断。埋点 tag 不变，主链路零改动。`versionCode` 65、`versionName` 1.1.6-tv |
 | 38 | **JXL 降采样提速测试版（长边 960）** | 用户发来 read-trace 日志：685MB 包 JXL 软解一张中位 10s/最大 16.7s，等解码门 9.4s，而网络仅 271ms、解压几百 ms——真凶是 jxl-rs 全分辨率软解的 TV 弱 CPU 算力。铁证：525x790 小图仅 1.6s。jxl-rs 只能 2 的幂降采样，1920→1280/1600 无效（仍全解再缩），故长边上限 1920→960 触发 1/2 降采样、软解像素量降 4 倍（预估 2-4s/张）。仅改 TV_JXL_MAX_EDGE，前台/预热缓存 key 自动一致。清晰度略降，测试版待实测。`versionCode` 66、`versionName` 1.1.7-tv |
+| 39 | **关预热测试版（验证等门瓶颈）** | 1.1.7 第二轮日志：edge=960 生效但预热软解仍 8.8s（降采样未减 codestream 解码量）、现场 decode 仅 13ms 却等门 7-20s——瓶颈转为预热与前台抢独占解码门。加 JXL_WARMUP_ENABLED=false 一次关掉首屏/滚动/单页三条预热路径，验证关预热后等门是否消失；冷页仍现场软解一次。保留 960 与日志。另记录：arm64 比 armv7 快是因 NEON 寄存器翻倍(32 vs 16)+64 位运算+大缓冲分配；JXL 无法硬件解码，Android 无 JXL codec。`versionCode` 67、`versionName` 1.1.8-tv |
 
 ---
 

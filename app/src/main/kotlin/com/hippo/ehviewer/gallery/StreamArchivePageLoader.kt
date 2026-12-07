@@ -65,6 +65,15 @@ const val OPENING_WARMUP_PAGES = 40
 const val ROLLING_WARMUP_PAGES = 30
 
 /**
+ * Master switch for background JXL warmup (opening batch / rolling / per-page).
+ * read-trace showed each warmup soft-decode holds the exclusive heavy-decode gate
+ * for ~9s, starving foreground turns (gate wait 7-20s) even when the target page
+ * was already cache-resident. Turning warmup off lets a foreground page own the
+ * gate: cold pages still soft-decode once on demand, then hit the JPEG disk cache.
+ */
+const val JXL_WARMUP_ENABLED = false
+
+/**
  * Stream-open a remote archive via [ArchiveByteSource] + libarchive seek/read.
  *
  * Local folder archives use mmap ([useArchivePageLoader]) and do **not** go through here.
@@ -439,6 +448,7 @@ suspend inline fun <T> useStreamArchivePageLoader(
                      * gate, so an interactive turn is never starved of CPU/heap.
                      */
                     private fun scheduleOpeningWarmup() {
+                        if (!JXL_WARMUP_ENABLED) return
                         if (!Settings.readerLibDirectBitmap.value) return
                         if (!initialWarmupScheduled.compareAndSet(false, true)) return
                         val count = minOf(size, OPENING_WARMUP_PAGES)
@@ -492,6 +502,7 @@ suspend inline fun <T> useStreamArchivePageLoader(
                      * best-effort decode gate, so a foreground flip is never blocked.
                      */
                     private fun scheduleRollingWarmup(demand: ReaderDemand) {
+                        if (!JXL_WARMUP_ENABLED) return
                         if (!Settings.readerLibDirectBitmap.value) return
                         val visibleEnd = demand.navigation.visiblePages.last
                         val visibleStart = demand.navigation.visiblePages.first
@@ -543,6 +554,7 @@ suspend inline fun <T> useStreamArchivePageLoader(
                      * convert concurrency never exceeds the interactive path.
                      */
                     private fun scheduleWarmup(index: Int, primary: Path) {
+                        if (!JXL_WARMUP_ENABLED) return
                         if (!getExtension(index).equals("jxl", ignoreCase = true)) return
                         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                             if (Settings.readerLibDirectBitmap.value) {
