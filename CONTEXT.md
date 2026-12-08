@@ -18,8 +18,8 @@
 
 | 项 | 值 |
 |---|---|
-| versionName（用户可见） | **1.1.9-tv** |
-| versionCode（内部） | **68** |
+| versionName（用户可见） | **1.3.1-tv** |
+| versionCode（内部） | **71** |
 | RAW_VERSION_NAME | `1.14.1`（固定上游基准，用于更新检查，避免误下载不兼容原版 APK） |
 | 最新 APK | `/workspace/LocalViewer-TV-v1.1.9-relrust-arm64-v8a.apk` / `...-armeabi-v7a.apk`（**关键修复**：Rust 库从 debug 改 release 编译，lto/strip 生效，libehviewer.so 23M→4.5M；含 960 降采样 + 关预热） |
 | 大小 | arm64 约 57 MB / armeabi 约 48 MB（R8 压缩） |
@@ -213,6 +213,8 @@ unzip -l <apk> | grep -oE "lib/(arm64-v8a|armeabi-v7a)/" | sort -u
 - **2026-12-02 已重置为干净起点**：丢弃上游 10926 次提交历史，用 orphan root commit（单一提交，无父）force push 覆盖 main；删除旧 `v1.14.1-tv` Release/tag，新建 `v1.0.2-tv` Release 并上传两个 APK。从此仓库历史与版本号都从 TV 版重新开始。
 - **PAT 无 workflow scope**：不能通过 PAT 在仓库根 `.github/workflows/` 创建/更新文件（push 会被拒）。已从提交中移除根 workflows 并加入 `.gitignore`（`/.github/workflows/`，仅根目录）；vendor 子目录里的 workflow 不受限、保留。
 - 沙箱网络对 `github.com` 的 git 端点**间歇 502**（`zeroproxy.local` 代理），push/API 需多次重试才成功；`api.github.com` 带 UA 更稳。遇到 502 不要判定失败，重试即可。
+- **2026-12-08**：旧 PAT 失效（401/403，无 scope），用户重新生成带 `repo` scope 的 PAT。更新 remote URL 并推送 `tv-clean` 分支全部提交到 main（1.0.3→1.3.1 共 24 提交，HEAD `613dff06b`）；同时把 README.md / README-TV.md 从 264/96 行简化为来源+功能+下载各 21 行（详细迭代历史仍在本文档）。
+- **2026-12-08 GitHub Release**：新建 `v1.3.1-tv` Release（id `473494779`，target `613dff06b`），上传两个 ABI：`LocalViewer-TV-v1.3.1-arm64-v8a.apk`（41,385,890 字节）、`LocalViewer-TV-v1.3.1-armeabi-v7a.apk`（39,942,608 字节），均 `state=uploaded` 核验通过。页面 `https://github.com/lbenw126/localviewer-tv/releases/tag/v1.3.1-tv`。此前仅有干净的起点 Release `v1.0.2-tv`。
 
 ---
 
